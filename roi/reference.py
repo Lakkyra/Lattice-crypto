@@ -6,6 +6,7 @@ All Pipeline B dependencies are optional and imported lazily. No model training 
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import shutil
 import subprocess
@@ -84,6 +85,16 @@ def list_available_reference_backends() -> dict[str, bool]:
     }
 
 
+@functools.lru_cache(maxsize=1)
+def _load_xrv_pspnet() -> tuple[object, object]:
+    """Lazily import torch/torchxrayvision and cache the pretrained PSPNet model."""
+    torch = _require_module("torch", "pip install torch torchxrayvision")
+    xrv = _require_module("torchxrayvision", "pip install torch torchxrayvision")
+    model = xrv.baseline_models.chestx_det.PSPNet()
+    model.eval()
+    return torch, model
+
+
 def predict_torchxrayvision_lungs(img: np.ndarray, cfg: RoiConfig | None = None) -> np.ndarray:
     """Run pretrained TorchXRayVision ChestX-Det PSPNet to benchmark 2D CXR lung extraction."""
     if cfg is None:
@@ -91,8 +102,7 @@ def predict_torchxrayvision_lungs(img: np.ndarray, cfg: RoiConfig | None = None)
     if img.ndim != 2:
         raise ValueError(f"Expected 2D grayscale CXR image, got shape {img.shape}")
 
-    torch = _require_module("torch", "pip install torch torchxrayvision")
-    xrv = _require_module("torchxrayvision", "pip install torch torchxrayvision")
+    torch, model = _load_xrv_pspnet()
 
     h, w = img.shape
     img_norm = normalize_float01(img)
@@ -101,8 +111,6 @@ def predict_torchxrayvision_lungs(img: np.ndarray, cfg: RoiConfig | None = None)
     scaled = (resized * 2048.0 - 1024.0).astype(np.float32)
     tensor = torch.from_numpy(scaled)[None, None, :, :]
 
-    model = xrv.baseline_models.chestx_det.PSPNet()
-    model.eval()
     with torch.no_grad():
         pred = model(tensor)
     probs = torch.sigmoid(pred[0]).cpu().numpy()
@@ -182,9 +190,12 @@ def predict_hdbet_nifti(
             "--save_bet_mask",
         ]
         subprocess.run(cmd, check=True)
-        mask_path = Path(tmp) / "hdbet_out_bet.nii.gz"
-        if not mask_path.exists():
-            mask_path = out_file
+        candidates = [
+            Path(tmp) / "hdbet_out_mask.nii.gz",
+            Path(tmp) / "hdbet_out_bet.nii.gz",
+            out_file,
+        ]
+        mask_path = next((c for c in candidates if c.exists()), out_file)
         nii = nib.as_closest_canonical(nib.load(str(mask_path)))
         slice_2d = _extract_2d_slice(
             np.asarray(nii.get_fdata()) > 0,
@@ -225,6 +236,55 @@ def predict_totalsegmentator_nifti(
             slice_index=slice_index,
         )
     return _enforce_reference_postconditions(slice_2d, slice_2d.shape, border_px)
+
+
+def predict_nifti_slice(
+    nifti_path: str | Path,
+    backend: str,
+    cfg: RoiConfig | None = None,
+    target_hw: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Dispatch a 3D NIfTI reference backend (hd-bet, totalsegmentator, lungmask) and slice to 2D."""
+    if cfg is None:
+        cfg = RoiConfig()
+    key = backend.strip().lower()
+    if key == "hd-bet":
+        mask = predict_hdbet_nifti(
+            nifti_path,
+            slice_axis=cfg.slice_axis,
+            slice_index=cfg.slice_index,
+            border_px=0,
+        )
+    elif key == "totalsegmentator":
+        roi_subset = ["brain"] if "brain" in cfg.organ.lower() else None
+        mask = predict_totalsegmentator_nifti(
+            nifti_path,
+            roi_subset=roi_subset,
+            slice_axis=cfg.slice_axis,
+            slice_index=cfg.slice_index,
+            border_px=0,
+        )
+    elif key == "lungmask":
+        mask = predict_lungmask_nifti(
+            nifti_path,
+            slice_axis=cfg.slice_axis,
+            slice_index=cfg.slice_index,
+            border_px=0,
+        )
+    else:
+        raise ValueError(f"Unsupported 3D NIfTI reference backend: {backend!r}")
+
+    if target_hw is not None and mask.shape != target_hw:
+        th, tw = int(target_hw[0]), int(target_hw[1])
+        mask = (
+            cv2.resize(
+                mask.astype(np.uint8) * 255,
+                (tw, th),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            > 0
+        )
+    return _enforce_reference_postconditions(mask, mask.shape, cfg.border_px)
 
 
 def get_reference_predictor(backend: str) -> Callable[[np.ndarray, RoiConfig], np.ndarray]:

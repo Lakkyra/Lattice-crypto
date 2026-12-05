@@ -172,13 +172,14 @@ def evaluate_pairs(
     out_dir: str | Path,
     cfg: RoiConfig | None = None,
     predictor: Callable[[np.ndarray, RoiConfig], np.ndarray] | None = None,
+    file_predictor: Callable[[Path, tuple[int, int], RoiConfig], np.ndarray] | None = None,
     worst_k: int = 10,
     save_overlays: bool = True,
 ) -> dict[str, object]:
     """Evaluate a predictor against ground-truth masks and write CSV, overlays, and worst failures."""
     if cfg is None:
         cfg = RoiConfig()
-    if predictor is None:
+    if predictor is None and file_predictor is None:
         predictor = roi_mask
 
     out_root = Path(out_dir)
@@ -188,7 +189,11 @@ def evaluate_pairs(
     rows: list[CaseMetrics] = []
     for case_id, img, gt_mask, img_src, mask_src in pairs:
         t0 = time.perf_counter()
-        pred_mask = predictor(img, cfg)
+        if file_predictor is not None:
+            pred_mask = file_predictor(Path(img_src), img.shape[:2], cfg)
+        else:
+            assert predictor is not None
+            pred_mask = predictor(img, cfg)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         m = compute_metrics(pred_mask, gt_mask)
@@ -351,6 +356,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--border-px", type=int, default=8, help="Steganography border pixels (default: 8).")
     parser.add_argument("--margin-px", type=int, default=2, help="Safety dilation margin (default: 2).")
     parser.add_argument("--resize", type=int, default=None, help="Optional square resize (e.g. 512).")
+    parser.add_argument("--slice-index", type=int, default=None, help="2D slice index for NIfTI volumes.")
     parser.add_argument("--timing-dir", default=None, help="Optional directory of full-size timing images.")
     parser.add_argument("--max-samples", type=int, default=None, help="Optional sample limit.")
     parser.add_argument("--worst-k", type=int, default=10, help="Number of worst failures to list.")
@@ -375,6 +381,7 @@ def main(argv: list[str] | None = None) -> int:
         denoise_sigma=args.denoise_sigma,
         border_px=args.border_px,
         margin_px=args.margin_px,
+        slice_index=args.slice_index,
     )
 
     items = _resolve_eval_items(
@@ -414,18 +421,37 @@ def main(argv: list[str] | None = None) -> int:
             img, gt_mask = resize_image_and_mask(img, gt_mask, (args.resize, args.resize))
         loaded_pairs.append((case_id, img, gt_mask, str(img_path), ";".join(str(p) for p in mask_paths)))
 
+    predictor = None
+    file_predictor = None
     if args.backend == "classical":
         predictor = roi_mask
-    else:
+    elif args.backend == "torchxrayvision":
         from .reference import get_reference_predictor
 
         predictor = get_reference_predictor(args.backend)
+    else:
+        from .reference import predict_nifti_slice
+
+        def _nifti_file_predictor(
+            src_path: Path,
+            target_hw: tuple[int, int],
+            cur_cfg: RoiConfig,
+        ) -> np.ndarray:
+            return predict_nifti_slice(
+                nifti_path=src_path,
+                backend=args.backend,
+                cfg=cur_cfg,
+                target_hw=target_hw,
+            )
+
+        file_predictor = _nifti_file_predictor
 
     summary = evaluate_pairs(
         pairs=loaded_pairs,
         out_dir=args.out,
         cfg=cfg,
         predictor=predictor,
+        file_predictor=file_predictor,
         worst_k=args.worst_k,
         save_overlays=not args.no_overlays,
     )

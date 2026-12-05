@@ -102,10 +102,11 @@ Or evaluate directly against a raw Montgomery/Shenzhen directory:
 python -m roi.evaluate --dataset path/to/MontgomerySet --resize 512 --out eval_results --organ lungs
 ```
 
-To benchmark Pipeline A against Pipeline B (`torchxrayvision`) on 2D CXRs:
+To benchmark Pipeline A against Pipeline B (`torchxrayvision` on 2D CXRs, or `hd-bet` / `totalsegmentator` / `lungmask` on 3D NIfTI volumes):
 
 ```bash
 python -m roi.evaluate --images-dir data/cxr_512/images --masks-dir data/cxr_512/masks --out eval_xrv --backend torchxrayvision
+python -m roi.evaluate --dataset data/brats_nifti --brats-nonzero --organ brain --backend hd-bet --out eval_hdbet
 ```
 
 Evaluation outputs:

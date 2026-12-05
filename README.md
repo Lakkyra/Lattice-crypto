@@ -116,10 +116,26 @@ Evaluation outputs:
 - `overlays/*.png`: Predicted contour (green), ground-truth contour (cyan), and leaked/missed organ tissue (red tint).
 - `timing_fullsize.csv`: Full-resolution runtime benchmark when `--timing-dir` is provided.
 
-### Public Benchmark Datasets (Check Licenses Before Use)
+### Public Benchmark Datasets & Licenses
 
-- **Chest X-Ray (Lungs):** Montgomery County CXR Set (left/right masks), Shenzhen Hospital CXR Set, JSRT.
-- **Brain MRI (Whole Brain):** NFBS, CC-359 skull-stripping masks, or BraTS volumes (`--brats-nonzero`, since BraTS is already skull-stripped so nonzero voxels equal the brain mask).
+- **Montgomery County CXR Set (`138` PA scans, `4020x4892` / `4892x4020`, split `leftMask`/`rightMask`):** Released publicly for research by the U.S. National Library of Medicine (NLM) / NIH (*Jaeger et al., IEEE TMI 2014*).
+- **Shenzhen Hospital CXR Set (`566` PA scans + binary lung masks from Mendeley `10.17632/8gf9vpkhgy`):** Released under **CC BY 4.0** (*Danilov et al.*).
+- **Other whole-organ references (check per-dataset licenses):** JSRT (chest X-ray), NFBS / CC-359 (skull-stripped brain MRI), BraTS (`--brats-nonzero`).
+
+---
+
+## Observed Benchmark Results (`512x512`, `border_px=8`, `margin_px=2`)
+
+| Pipeline / Backend | Dataset (`n`) | Mean Dice | Median Dice | Mean IoU | Precision | Recall | **Mean Leakage (`1 - Recall`)** | ROI Area Frac | Mean Runtime |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Pipeline A (Classical LoG)** | Montgomery (`138`) | 0.8357 | 0.8642 | 0.7324 | 0.8447 | 0.8396 | **0.1604** | 0.2487 | **78.31 ms** |
+| **Pipeline B (`torchxrayvision` PSPNet, CPU)** | Montgomery (`138`) | 0.8716 | 0.8740 | 0.7732 | 0.7928 | 0.9692 | **0.0308** | 0.3120 | 3797.79 ms |
+| **Pipeline A (Classical LoG)** | Shenzhen (`566`) | 0.7592 | 0.7899 | 0.6263 | 0.7561 | 0.7830 | **0.2170** | 0.2575 | **163.66 ms** |
+| **Pipeline B (`torchxrayvision` PSPNet, CPU)** | Shenzhen (`100`) | 0.8590 | 0.8609 | 0.7553 | 0.7743 | 0.9707 | **0.0293** | 0.2948 | 3283.39 ms |
+| **Pipeline A (Classical LoG)** | Combined (`704`) | 0.7742 | 0.8066 | 0.6471 | 0.7735 | 0.7941 | **0.2059** | 0.2558 | **160.92 ms** |
+
+- **Full-size timing (`5` Montgomery `4020x4892` scans, Pipeline A):** mean **`20.99 s`** (`20988.14 ms`, range `17.79 s`–`28.30 s` in `combined_a`; `27.76 s` in `montgomery_a`), vs `78–161 ms` at `512x512` (~130x–350x faster after resizing).
+- **Cryptographic workload reduction:** Pipeline A isolates **~24.9%–25.8%** of pixels as ROI, leaving **~74%–75%** of background pixels unencrypted.
 
 ---
 
@@ -151,9 +167,9 @@ Includes:
 
 ## Known Failure Modes
 
-1. **Severe pulmonary consolidation / pleural effusion (TB / pneumonia):** Dense bright opacities covering an entire lobe or hemithorax reduce dark-vs-wall contrast, causing LoG edges to bisect the lung or miss the opacified base (increasing `leakage`).
-2. **Weak diaphragmatic / cardiac boundaries:** Low contrast between the lower lung base and subdiaphragmatic soft tissue can break a pure Marr-Hildreth zero-crossing loop. The `two_largest_dark_regions` fallback (`enable_dark_fallback=True`) mitigates this using central thoracic Otsu cavities gated away from borders, but severe abdominal gas (gastric bubble) adjacent to a thin diaphragm can occasionally merge or compete as a dark pocket.
-3. **Prominent ribs, clavicles, or medical hardware:** High-contrast pacemakers, sternotomy wires, ECG leads, or overlapping posterior ribs introduce internal LoG edges that can split a lung field if `log_sigma` is too small. Using `log_sigma >= 2.5` (at `512x512`) and left/right hemithorax balancing reduces split-lung failures.
-4. **Scanned film borders & collimation strips:** White outer film borders can enclose dark external air above the shoulders, tricking pure contrast filters. `_is_outer_corner_pocket` rejects dark regions hugging outer image corners (`<= 3.5%` margin), though unusually thick (`> 5%`) white borders or asymmetric framing can still trap external air pockets.
-5. **Tightly cropped scans touching the `border_px` frame:** If a lung apex, costophrenic angle, or skull extends into the outer `border_px` pixels, clamping the frame to `False` creates unavoidable edge leakage by design of the steganography frame.
-6. **Scale sensitivity (`log_sigma` & `margin_px` across resolutions):** Default `log_sigma` (`2.5`–`3.0`) and `margin_px` (`2`) are tuned for `512x512` inputs. Running unchanged pixel-space defaults on full-resolution `4000x4800` scans reduces the relative smoothing scale and safety buffer (~8x smaller relative to organ width); resize to `512x512` for consistent segmentation behavior or scale `log_sigma`/`margin_px` proportionally when running at native resolution.
+1. **Severe pulmonary consolidation / pleural effusion (TB / pneumonia):** Dense bright opacities covering an entire lobe or hemithorax (e.g., `MCUCXR_0126_1`, `MCUCXR_0275_1`) reduce dark-vs-wall contrast, causing LoG edges to bisect the lung or miss the opacified base (increasing `leakage`).
+2. **Weak diaphragmatic / cardiac boundaries & mediastinal bridges:** Low contrast between the lower lung base and subdiaphragmatic soft tissue can break fine-scale Marr-Hildreth zero-crossings; lung-scale LoG (`sigma >= 0.011 * min(H, W)`) bridges ribs cleanly, though narrow upper-mediastinal spaces (`MCUCXR_0282_1`) or adjacent gastric air bubbles (`MCUCXR_0001_0`) can occasionally merge or compete.
+3. **Prominent ribs, clavicles, or pediatric / AP axillary skinfolds:** High-contrast pacemakers, sternotomy wires, or bright scapulae on supine/AP pediatric films (e.g., `CHNCXR_0075_0`) can create dark subcutaneous lateral skinfold grooves outside the ribcage that mimic bilateral dark regions.
+4. **Scanned film borders & collimation strips:** White outer film borders or `"PA ERECT"` / `"L"` markers can skew naive global intensity peaks or enclose external air above the shoulders. Robust `[0.5, 98.5]` normalization and `_is_outer_corner_pocket` mitigate these, though unusually thick (`> 5%`) white borders or asymmetric framing can still trap external air pockets.
+5. **Tightly cropped scans touching the `border_px` frame:** If a lung apex, costophrenic angle (`MCUCXR_0022_0`, `MCUCXR_0023_0`, `MCUCXR_0354_1`), or skull extends into the outer `border_px` pixels, clamping the frame to `False` creates unavoidable edge leakage by design of the steganography frame.
+6. **Scale sensitivity (`log_sigma` & `margin_px` across resolutions):** Default `log_sigma` (`2.5`–`3.0`) and `margin_px` (`2`) are tuned for `512x512` inputs. While the lung-scale fallback scales with `min(H, W)`, running pixel-space fine-edge parameters unchanged on full-resolution `4020x4892` scans takes ~21–28s vs ~78–161ms at `512x512`.

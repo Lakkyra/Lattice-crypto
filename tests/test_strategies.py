@@ -120,6 +120,29 @@ def test_two_largest_dark_regions_white_frame_and_marker() -> None:
     assert not np.any(pred[8:70, -70:-8])
 
 
+def test_two_largest_dark_regions_tight_crop_and_stamp() -> None:
+    """Tightly cropped top/bottom lungs with bright 'PA ERECT' stamp are not discarded."""
+    import cv2
+
+    img, gt_lungs = _make_synthetic_cxr(shape=(512, 512), weak_diaphragm=True, seed=55)
+    # Crop vertically so lung apices touch top rows and bases approach bottom rows,
+    # and stamp a bright 255 white 'PA ERECT' marker box at upper right.
+    cropped_img = img[95:420, :].copy()
+    cropped_gt = gt_lungs[95:420, :].copy()
+    cropped_img = cv2.resize(cropped_img, (512, 512), interpolation=cv2.INTER_AREA)
+    cropped_gt = cv2.resize(
+        cropped_gt.astype(np.uint8) * 255, (512, 512), interpolation=cv2.INTER_NEAREST
+    ) > 0
+    cv2.rectangle(cropped_img, (410, 22), (485, 60), 255, thickness=-1)
+
+    cfg = RoiConfig(organ="lungs", log_sigma=3.0, denoise_sigma=1.2, margin_px=2, border_px=8)
+    pred = roi_mask(cropped_img, cfg)
+    metrics = compute_metrics(pred, cropped_gt)
+
+    assert metrics["dice"] > 0.80, f"Tightly cropped CXR Dice too low: {metrics}"
+    assert metrics["leakage"] < 0.25
+
+
 def test_inner_of_bone_ring_head_ct() -> None:
     """Head CT strategy extracts brain parenchyma inside the bright skull ring."""
     img, brain_gt = _make_synthetic_head_ct(shape=(256, 256))

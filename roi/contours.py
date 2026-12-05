@@ -34,9 +34,12 @@ def _ring_stats(
     mask: np.ndarray,
     img_norm: np.ndarray,
     bbox: tuple[int, int, int, int],
-    ring_radius: int = 5,
+    ring_radius: int | None = None,
 ) -> tuple[float, float, float]:
     """Compute interior mean/median intensity and surrounding ring mean intensity."""
+    h, w = mask.shape
+    if ring_radius is None:
+        ring_radius = max(5, int(round(0.014 * min(h, w))))
     y0, x0, y1, x1 = bbox
     sub_mask_tight = mask[y0:y1, x0:x1]
     vals = img_norm[y0:y1, x0:x1][sub_mask_tight]
@@ -45,7 +48,6 @@ def _ring_stats(
     mean_val = float(np.mean(vals))
     median_val = float(np.median(vals))
 
-    h, w = mask.shape
     pad = ring_radius + 1
     ry0 = max(0, y0 - pad)
     ry1 = min(h, y1 + pad)

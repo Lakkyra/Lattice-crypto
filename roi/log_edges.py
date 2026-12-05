@@ -144,11 +144,15 @@ def marr_hildreth_zero_crossings(
         crossings[1:-1, 1:-1] |= exact_cross
         strength[1:-1, 1:-1] = np.maximum(strength[1:-1, 1:-1], exact_strength)
 
-    peak = float(np.max(np.abs(log_resp)))
+    abs_resp = np.abs(log_resp)
+    peak = float(np.max(abs_resp))
     if peak <= 1e-12:
         return np.zeros((h, w), dtype=bool), strength
 
-    high_thresh = float(strength_thresh) if strength_thresh is not None else rel_thresh * peak
+    # Clamp outlier spike influence (e.g., bright scanner text stamps) via 98.5th percentile.
+    p985 = float(np.percentile(abs_resp, 98.5))
+    scale_ref = min(peak, 3.0 * p985) if p985 > 1e-12 else peak
+    high_thresh = float(strength_thresh) if strength_thresh is not None else rel_thresh * scale_ref
     strong = crossings & (strength >= high_thresh)
     if hysteresis_low_ratio >= 1.0 or not np.any(strong):
         return strong, strength

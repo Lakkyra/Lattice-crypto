@@ -7,10 +7,10 @@ from typing import Callable
 import cv2
 import numpy as np
 from scipy import ndimage
-from skimage.filters import threshold_otsu
 
 from .config import VALID_STRATEGIES, RoiConfig
 from .contours import ContourCandidate, extract_contours_from_binary
+from .io import normalize_float01
 
 OrganStrategy = Callable[
     [list[ContourCandidate], np.ndarray, np.ndarray, RoiConfig],
@@ -97,42 +97,65 @@ def _directional_surround_count(
 def _is_outer_corner_pocket(
     cand: ContourCandidate,
     shape: tuple[int, int],
-    corner_frac: float = 0.035,
+    corner_frac: float = 0.04,
 ) -> bool:
     """Detect external air pockets trapped inside thin scanned film borders near image corners."""
     h, w = shape
     margin = max(8, int(round(corner_frac * min(h, w))))
     y0, x0, y1, x1 = cand.bbox
     near_top = y0 <= margin
-    near_bottom = y1 >= h - margin
     near_left = x0 <= margin
     near_right = x1 >= w - margin
-    return (near_top or near_bottom) and (near_left or near_right)
+    if near_top and (near_left or near_right):
+        return True
+    # Small corner air pockets near the bottom outside the lower torso (not full-height lungs).
+    near_bottom = y1 >= h - margin
+    if near_bottom and y0 > int(0.45 * h) and (near_left or near_right):
+        return True
+    return False
+
+
+def _touches_lung_disqualifying_border(
+    cand: ContourCandidate,
+    shape: tuple[int, int],
+    border_margin: int = 2,
+) -> bool:
+    """Reject contours touching side edges or spanning wide top/bottom collimation strips."""
+    h, w = shape
+    y0, x0, y1, x1 = cand.bbox
+    if x0 <= border_margin or x1 >= w - border_margin:
+        return True
+    if (y0 <= border_margin or y1 >= h - border_margin) and (x1 - x0) > int(0.6 * w):
+        return True
+    return False
 
 
 def _filter_dark_lung_candidates(
     candidates: list[ContourCandidate],
     img_norm: np.ndarray,
-    max_lung_frac: float = 0.45,
+    max_lung_frac: float = 0.42,
     min_contrast: float = 0.015,
 ) -> list[ContourCandidate]:
     """Filter contour candidates for enclosed dark lung-like thoracic cavities."""
     h, w = img_norm.shape
     total_px = h * w
     max_lung_area = int(round(max_lung_frac * total_px))
-    body_75 = float(np.percentile(img_norm, 75))
+    body_90 = float(np.percentile(img_norm, 90))
+    border_margin = max(1, int(round(0.004 * min(h, w))))
 
     valid: list[ContourCandidate] = []
     for c in candidates:
-        if c.touches_border or c.area > max_lung_area:
+        if _touches_lung_disqualifying_border(c, (h, w), border_margin=border_margin):
+            continue
+        if c.area > max_lung_area:
             continue
         if _is_outer_corner_pocket(c, (h, w)):
             continue
         if (c.ring_mean_intensity - c.mean_intensity) < min_contrast:
             continue
-        if c.mean_intensity > body_75:
+        if c.mean_intensity > body_90:
             continue
-        if _directional_surround_count(c, img_norm) < 3:
+        if _directional_surround_count(c, img_norm) < 2:
             continue
         valid.append(c)
 
@@ -176,63 +199,67 @@ def _thoracic_dark_fallback_candidates(
     img_norm: np.ndarray,
     log_resp: np.ndarray,
     cfg: RoiConfig,
-) -> list[ContourCandidate]:
-    """Build enclosed dark thoracic cavity candidates when pure LoG edges have breaks."""
+) -> tuple[list[ContourCandidate], np.ndarray]:
+    """Extract enclosed lung-scale LoG positive cavities when fine-scale edge loops break."""
+    del log_resp
     h, w = img_norm.shape
     total_px = h * w
     min_area = max(16, int(round(cfg.min_region_area_frac * total_px)))
-    max_area = max(min_area + 1, int(round(0.45 * total_px)))
+    max_area = max(min_area + 1, int(round(0.42 * total_px)))
 
-    if cfg.denoise_sigma > 0:
-        smooth = ndimage.gaussian_filter(img_norm, sigma=cfg.denoise_sigma)
-    else:
-        smooth = img_norm
+    # Robustly normalize so high-intensity stamp markers ("PA ERECT", "L") do not skew LoG.
+    clip_p = cfg.clip_percentiles if cfg.clip_percentiles is not None else (0.5, 98.5)
+    norm_robust = normalize_float01(img_norm, clip_percentiles=clip_p)
 
-    # Compute Otsu threshold on the central thoracic crop to avoid black collimation margins.
-    cy0, cy1 = int(0.15 * h), max(int(0.15 * h) + 2, int(0.85 * h))
-    cx0, cx1 = int(0.15 * w), max(int(0.15 * w) + 2, int(0.85 * w))
-    central = smooth[cy0:cy1, cx0:cx1]
-    if float(np.ptp(central)) <= 1e-9:
-        return []
-    thresh = float(threshold_otsu(central))
+    # Lung-scale LoG smooths across ribs while preserving pleural, mediastinal, and diaphragmatic walls.
+    lung_sigma = max(float(cfg.log_sigma), 0.011 * min(h, w))
+    lr_lung = ndimage.gaussian_laplace(norm_robust, sigma=lung_sigma)
+    pos = lr_lung > 0.0
+    if not np.any(pos):
+        return [], norm_robust
 
-    # Dark regions inside the image, excluding components touching outer borders.
-    del log_resp
-    dark = smooth < thresh
-    margin = max(1, min(2, cfg.border_px // 2))
+    margin = max(2, int(round(0.010 * min(h, w))))
+    labeled, num = ndimage.label(pos)
+    if num == 0:
+        return [], norm_robust
 
-    def _remove_border_dark(dark_mask: np.ndarray) -> np.ndarray:
-        labeled, num = ndimage.label(dark_mask)
-        if num == 0:
-            return np.zeros_like(dark_mask, dtype=bool)
-        edge_labels: set[int] = set()
-        edge_labels.update(np.unique(labeled[:margin, :]).tolist())
-        edge_labels.update(np.unique(labeled[h - margin :, :]).tolist())
-        edge_labels.update(np.unique(labeled[:, :margin]).tolist())
-        edge_labels.update(np.unique(labeled[:, w - margin :]).tolist())
-        edge_labels.discard(0)
-        res = dark_mask.copy()
-        if edge_labels:
-            res[np.isin(labeled, list(edge_labels))] = False
-        return res
+    # Remove air pockets connected to side borders, outer top corners, or wide collimation strips,
+    # while preserving tightly cropped lung apices/bases that touch central top/bottom rows.
+    b_lbls: set[int] = set()
+    b_lbls.update(np.unique(labeled[:, :margin]).tolist())
+    b_lbls.update(np.unique(labeled[:, w - margin :]).tolist())
+    b_lbls.update(np.unique(labeled[:margin, : int(0.12 * w)]).tolist())
+    b_lbls.update(np.unique(labeled[:margin, int(0.88 * w) :]).tolist())
+    for edge_slice in (labeled[: max(2, margin // 2), :], labeled[h - max(2, margin // 2) :, :]):
+        edge_lbls = set(np.unique(edge_slice).tolist()) - {0}
+        for el in edge_lbls:
+            m_el = labeled == el
+            _, xs = np.where(m_el)
+            if xs.size == 0:
+                continue
+            if (int(xs.max()) - int(xs.min())) > int(0.6 * w) or float(np.mean(norm_robust[m_el])) < 0.08:
+                b_lbls.add(el)
+    b_lbls.discard(0)
 
-    internal_dark = _remove_border_dark(dark)
+    internal_dark = pos.copy()
+    if b_lbls:
+        internal_dark[np.isin(labeled, list(b_lbls))] = False
     if not np.any(internal_dark):
-        # Seal 1-2px gaps in the outer chest wall if dark lungs leaked to background air.
-        seal_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        sealed_wall = cv2.morphologyEx((~dark).astype(np.uint8), cv2.MORPH_CLOSE, seal_kernel) > 0
-        internal_dark = _remove_border_dark(~sealed_wall)
+        return [], norm_robust
 
-    if not np.any(internal_dark):
-        return []
+    close_r = max(2, int(round(0.008 * min(h, w))))
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * close_r + 1, 2 * close_r + 1))
+    closed = cv2.morphologyEx(internal_dark.astype(np.uint8), cv2.MORPH_CLOSE, close_k) > 0
+    closed = np.asarray(ndimage.binary_fill_holes(closed), dtype=bool)
 
-    return extract_contours_from_binary(
-        binary_map=internal_dark.astype(np.uint8),
-        img_norm=img_norm,
+    cands = extract_contours_from_binary(
+        binary_map=closed.astype(np.uint8),
+        img_norm=norm_robust,
         min_area=min_area,
         max_area=max_area,
-        border_margin=margin,
+        border_margin=1,
     )
+    return cands, norm_robust
 
 
 def two_largest_dark_regions(
@@ -249,17 +276,17 @@ def two_largest_dark_regions(
     """
     h, w = img_norm.shape
     tier1 = _filter_dark_lung_candidates(candidates, img_norm)
-    min_plausible = max(16, int(round(0.015 * h * w)))
+    min_plausible = max(16, int(round(0.04 * h * w)))
     plausible_tier1 = [c for c in tier1 if c.area >= min_plausible]
 
-    if len(plausible_tier1) >= 2:
+    if len(plausible_tier1) >= 2 and (plausible_tier1[0].area + plausible_tier1[1].area) >= int(0.09 * h * w):
         return _pick_two_lungs(plausible_tier1, (h, w))
 
     if not cfg.enable_dark_fallback:
         return _pick_two_lungs(tier1, (h, w))
 
-    tier2_raw = _thoracic_dark_fallback_candidates(img_norm, log_resp, cfg)
-    tier2 = _filter_dark_lung_candidates(tier2_raw, img_norm)
+    tier2_raw, norm_robust = _thoracic_dark_fallback_candidates(img_norm, log_resp, cfg)
+    tier2 = _filter_dark_lung_candidates(tier2_raw, norm_robust)
     combined = _deduplicate_nested(plausible_tier1 + tier2)
     if not combined:
         combined = _deduplicate_nested(tier1 + tier2)

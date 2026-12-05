@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lattice-crypto-roi"
+version = "0.1.0"
+description = "ROI-extraction module for Selective Medical Image Cryptography Using Chaos and Reversible Cellular Automata"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "scikit-image>=0.22",
+    "opencv-python-headless>=4.9",
+    "pydicom>=2.4",
+    "nibabel>=5.2",
+    "matplotlib>=3.8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+reference-cxr = [
+    "torch>=2.1",
+    "torchxrayvision>=1.2",
+]
+reference-3d = [
+    "HD-BET",
+    "TotalSegmentator",
+    "lungmask",
+]
+
+[tool.setuptools.packages.find]
+include = ["roi*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"

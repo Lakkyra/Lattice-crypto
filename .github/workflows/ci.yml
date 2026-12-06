@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python and locked dependencies
+        run: uv sync --extra dev --locked
+
+      - name: Run pytest
+        run: uv run --no-sync pytest -v
+
+      - name: Smoke test CLI entrypoints
+        run: |
+          uv run --no-sync python -m roi.extract --help
+          uv run --no-sync python -m roi.prepare_dataset --help
+          uv run --no-sync python -m roi.evaluate --help
+          uv run --no-sync python scripts/setup_data.py --help

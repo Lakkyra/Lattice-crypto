@@ -21,24 +21,55 @@ A downstream encryption module encrypts **only** the extracted Region of Interes
 - `roi/datasets.py` & `roi/prepare_dataset.py`: Montgomery (`leftMask` + `rightMask` merge), Shenzhen (`_mask`), and Mendeley CXR discovery + `512x512` preparation (`INTER_AREA` images, `INTER_NEAREST` masks) keeping 5 full-size images for timing benchmarks.
 - `roi/evaluate.py`: Whole-organ evaluation CLI (`python -m roi.evaluate`) reporting Dice, IoU, precision, recall, **`leakage = 1 - recall`**, ROI area fraction, runtime, overlay PNGs, CSV logs, and worst-failure ranking.
 - `roi/reference.py`: Optional Pipeline B pretrained reference wrappers (`torchxrayvision`, `HD-BET`, `TotalSegmentator`, `lungmask`) for benchmarking Pipeline A only.
+- `scripts/setup_data.py`: Cross-platform dataset bootstrapper downloading Montgomery + Shenzhen into `data/raw/` and preparing `data/combined_512/`.
 
 ---
 
-## Installation
+## Teammate Onboarding & Installation
 
-Inside `Lattice-crypto/`:
+Pinned Python (`3.12` in `.python-version`) and locked dependencies (`uv.lock`) ensure every contributor runs identical package versions.
+
+### 1. Clone & Install Locked Environment
 
 ```bash
-python -m uv venv .venv
-.venv\Scripts\activate
-python -m uv pip install -e ".[dev]"
+git clone https://github.com/Lakkyra/Lattice-crypto.git
+cd Lattice-crypto
+
+# Recommended (installs exact versions from uv.lock)
+python -m uv sync --extra dev --locked
 ```
 
-Optional Pipeline B reference packages (not required for Pipeline A):
+Activate the virtual environment and run tests immediately (no dataset needed for `pytest`):
+
+- **Windows (PowerShell):**
+  ```powershell
+  .venv\Scripts\Activate.ps1
+  pytest -v
+  ```
+- **macOS / Linux:**
+  ```bash
+  source .venv/bin/activate
+  pytest -v
+  ```
+
+*(Fallback without `uv`: `python -m venv .venv`, activate, then `pip install -e ".[dev]"`.)*
+
+### 2. Optional: Download & Prepare Real CXR Data (`data/` Is Gitignored)
+
+`data/` and `eval_results/` are gitignored so the repository stays lightweight. To reproduce the `704`-image `512x512` dataset (`138` Montgomery + `566` Shenzhen) and `5` full-size timing scans locally:
 
 ```bash
-# 2D chest X-ray reference (TorchXRayVision)
-pip install -e ".[reference-cxr]"
+python scripts/setup_data.py
+```
+
+*(Alternatively, pass `--dataset montgomery` for Montgomery-only or copy a teammate's zipped `data/combined_512/` directly into `Lattice-crypto/data/combined_512/`.)*
+
+### 3. Optional Pipeline B Reference Packages (Not Required for Pipeline A)
+
+```bash
+# 2D chest X-ray reference (CPU PyTorch + TorchXRayVision; avoids ~2.5 GB CUDA download)
+python -m uv pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+python -m uv pip install torchxrayvision
 
 # 3D NIfTI volumetric references (HD-BET / TotalSegmentator / lungmask)
 pip install -e ".[reference-3d]"

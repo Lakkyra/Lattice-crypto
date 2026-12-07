@@ -1,0 +1,62 @@
+=================================================================
+CSQM 2D Chaotic Map - Comprehensive Test & Diagram Report
+Default Parameters: a=20.3, b=15.7, c=3.1
+Initial Conditions: x0=0.3141, y0=0.2718
+=================================================================
+
+[1] Lyapunov Exponent Analysis
+  Default (20.3, 15.7, 3.1): LE1=3.958373, LE2=3.658615, D_KY=2.0000
+  Sweep a in [1, 50] (120 pts): LE1 in [2.0622, 4.8439], LE2 in [1.5204, 4.6298], hyperchaotic=120/120
+  Sweep b in [1, 50] (120 pts): LE1 in [3.8652, 4.0637], LE2 in [3.5421, 3.7608], hyperchaotic=120/120
+  Sweep c in [0.1, 20] (80 pts): LE1 in [3.9146, 3.9936], LE2 in [3.6091, 3.7206], hyperchaotic=80/80
+  2D Heatmap (a,b in [5,100], 30x30): min(LE2)=2.0760, max(LE2)=5.3556, hyperchaotic=900/900
+
+[2] Bifurcation, Phase Portrait & Histogram Uniformity
+  Phase space (N=50,000): mean(x)=0.50201, mean(y)=0.50603
+  Uniformity chi2 (crit alpha=0.05: 293.25): 2D=366.49, 1D_x=291.79, 1D_y=310.24
+
+[3] 0-1 Gottwald-Melbourne Test for Chaos
+  Default (20.3, 15.7, 3.1): K_x = 0.997618, K_y = 0.998112 (ideal chaos ~ 1.0)
+  0-1 Test across a in [1, 50] (50 pts): min K=0.9952, median K=0.9981, max K=0.9992
+
+[4] Entropy & Complexity Measures
+  Permutation Entropy (m=5): PE_x = 0.998600, PE_y = 0.998642 (ideal 1.0)
+  Sample Entropy (m=2):      SampEn_x = 2.201068, SampEn_y = 2.159625
+  Approximate Entropy (m=2): ApEn_x = 2.068393
+  Lempel-Ziv Complexity:     LZ_x (norm) = 1.039099
+  8-bit Shannon Entropy:     H = 7.995831 bits/byte (ideal 8.0)
+
+[5] Perturbation Sensitivity (10^-14) & Autocorrelation
+  $\Delta x_0 = 10^{-14}$     : iter_to_0.1= 8, NPCR=99.68%, UACI=33.45%, BitDiff=50.00%
+  $\Delta y_0 = 10^{-14}$     : iter_to_0.1= 7, NPCR=99.58%, UACI=34.02%, BitDiff=50.08%
+  $\Delta a = 10^{-14}$       : iter_to_0.1= 9, NPCR=99.46%, UACI=33.27%, BitDiff=49.85%
+  $\Delta b = 10^{-14}$       : iter_to_0.1=11, NPCR=99.62%, UACI=33.52%, BitDiff=49.77%
+  $\Delta c = 10^{-14}$       : iter_to_0.1=10, NPCR=99.59%, UACI=33.83%, BitDiff=50.04%
+  Max |AC(x)| lags 1..20: 0.01295; Max |AC(y)|: 0.00941; Cross-corr(x,y): -0.00488
+
+[6] NIST SP 800-22 Statistical Randomness Tests (1,000,000 bits, 5 streams)
+  Generated 125,000 bytes (1,000,000 bits) via chaos_tests.keystream in 0.276 s (453,710 states/s)
+  Canonical (20.3, 15.7, 3.1)   : fails=[]
+  Stream 2 (25.1, 18.4, 4.2)    : fails=[]
+  Stream 3 (33.7, 22.9, 5.5)    : fails=[]
+  Stream 4 (41.2, 29.8, 3.9)    : fails=["Maurer's Universal"]
+  Stream 5 (17.6, 35.3, 6.1)    : fails=[]
+
+  Canonical Stream (20.3, 15.7, 3.1) Detailed NIST p-values (alpha = 0.01):
+    Frequency (Monobit)            | canon_p=0.547174 [PASS] | 5-stream pass=5/5 | mean_p=0.3964
+    Block Frequency (m=128)        | canon_p=0.760886 [PASS] | 5-stream pass=5/5 | mean_p=0.4352
+    Cumulative Sums (Fwd)          | canon_p=0.908156 [PASS] | 5-stream pass=5/5 | mean_p=0.4694
+    Cumulative Sums (Rev)          | canon_p=0.395963 [PASS] | 5-stream pass=5/5 | mean_p=0.4738
+    Runs                           | canon_p=0.231838 [PASS] | 5-stream pass=5/5 | mean_p=0.2410
+    Longest Run of Ones            | canon_p=0.644431 [PASS] | 5-stream pass=5/5 | mean_p=0.5386
+    Binary Matrix Rank             | canon_p=0.138917 [PASS] | 5-stream pass=5/5 | mean_p=0.4643
+    DFT (Spectral)                 | canon_p=0.215403 [PASS] | 5-stream pass=5/5 | mean_p=0.4675
+    Non-Overlapping Template       | canon_p=0.836020 [PASS] | 5-stream pass=5/5 | mean_p=0.3997
+    Overlapping Template           | canon_p=0.447328 [PASS] | 5-stream pass=5/5 | mean_p=0.5219
+    Maurer's Universal             | canon_p=0.601865 [PASS] | 5-stream pass=4/5 | mean_p=0.2891
+    Approximate Entropy            | canon_p=0.127158 [PASS] | 5-stream pass=5/5 | mean_p=0.4271
+    Random Excursions (min)        | canon_p=0.125144 [PASS] | 5-stream pass=2/2 | mean_p=0.0810
+    Random Excursions Var (min)    | canon_p=0.053647 [PASS] | 5-stream pass=2/2 | mean_p=0.1228
+    Serial (p1)                    | canon_p=0.577454 [PASS] | 5-stream pass=5/5 | mean_p=0.5029
+    Serial (p2)                    | canon_p=0.573342 [PASS] | 5-stream pass=5/5 | mean_p=0.3121
+    Linear Complexity              | canon_p=0.177277 [PASS] | 5-stream pass=5/5 | mean_p=0.4903

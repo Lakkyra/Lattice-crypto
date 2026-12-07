@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import dataclasses
+import io
 import time
 import zlib
 from dataclasses import dataclass
@@ -24,6 +25,28 @@ from .pipeline import (
     roi_mask,
     serialize_polygons,
 )
+
+
+def _write_text_retry(path: Path, text: str, retries: int = 8, delay_s: float = 0.2) -> None:
+    """Write UTF-8 text with brief retries to tolerate transient Windows/OneDrive file locks."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(retries):
+        try:
+            path.write_text(text, encoding="utf-8")
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay_s)
+
+
+def _write_csv_dicts(path: Path, fieldnames: list[str], rows: list[dict[str, object]]) -> None:
+    """Serialize dict rows as CSV and write safely via ``_write_text_retry``."""
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    _write_text_retry(path, buf.getvalue())
 
 
 @dataclass(frozen=True)
@@ -122,12 +145,13 @@ def render_evaluation_overlay(
     banner_h = 28
     canvas = np.zeros((bgr.shape[0] + banner_h, bgr.shape[1], 3), dtype=np.uint8)
     canvas[banner_h:, :] = bgr
+    font_scale = 0.42 if bgr.shape[1] <= 560 else 0.5
     cv2.putText(
         canvas,
         title_text,
         (8, 19),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.5,
+        font_scale,
         (240, 240, 240),
         1,
         cv2.LINE_AA,
@@ -138,6 +162,59 @@ def render_evaluation_overlay(
     if not ok:
         raise IOError(f"Failed to encode overlay PNG to {out_path}")
     out_path.write_bytes(buf.tobytes())
+
+
+def _write_hull_comparison_overlays(
+    out_root: Path,
+    case_ids: list[str],
+    modes: list[str],
+) -> Path:
+    """Stitch per-mode overlays side-by-side into ``comparison_overlays/<case_id>.png``."""
+    comp_dir = out_root / "comparison_overlays"
+    comp_dir.mkdir(parents=True, exist_ok=True)
+    mode_tag = " | ".join(modes)
+
+    for case_id in case_ids:
+        panels: list[np.ndarray] = []
+        for mode in modes:
+            panel_path = out_root / f"hull_{mode}" / "overlays" / f"{case_id}.png"
+            data = np.frombuffer(panel_path.read_bytes(), dtype=np.uint8)
+            panel = cv2.imdecode(data, cv2.IMREAD_COLOR)
+            if panel is None:
+                raise IOError(f"Failed to decode overlay PNG {panel_path}")
+            panels.append(panel)
+
+        h0, w0 = panels[0].shape[:2]
+        sep = np.full((h0, 4, 3), 80, dtype=np.uint8)
+        stitched_parts: list[np.ndarray] = []
+        for idx, panel in enumerate(panels):
+            if panel.shape[:2] != (h0, w0):
+                panel = cv2.resize(panel, (w0, h0), interpolation=cv2.INTER_AREA)
+            if idx > 0:
+                stitched_parts.append(sep)
+            stitched_parts.append(panel)
+        body = cv2.hconcat(stitched_parts)
+
+        header_h = 28
+        canvas = np.zeros((body.shape[0] + header_h, body.shape[1], 3), dtype=np.uint8)
+        canvas[header_h:, :] = body
+        legend = f"{case_id} | Panels: {mode_tag} | Green: Pred ROI | Cyan: GT | Red: Missed/Leaked"
+        cv2.putText(
+            canvas,
+            legend,
+            (10, 19),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (245, 245, 245),
+            1,
+            cv2.LINE_AA,
+        )
+        ok, buf = cv2.imencode(".png", canvas)
+        if not ok:
+            raise IOError(f"Failed to encode comparison overlay for {case_id}")
+        (comp_dir / f"{case_id}.png").write_bytes(buf.tobytes())
+
+    return comp_dir
 
 
 def _resolve_eval_items(
@@ -250,8 +327,8 @@ def evaluate_pairs(
 
         if save_overlays:
             title = (
-                f"{case_id} | Dice={m['dice']:.3f} | Leak={m['leakage']:.3f} | "
-                f"ROI={m['roi_area_frac']:.2f} | {elapsed_ms:.1f}ms"
+                f"{case_id} [{cfg.hull}] | Dice={m['dice']:.3f} | Leak={m['leakage']:.3f} | "
+                f"ROI={m['roi_area_frac']:.2f}"
             )
             render_evaluation_overlay(
                 img=img,
@@ -285,19 +362,11 @@ def evaluate_pairs(
         "image_path",
         "mask_path",
     ]
-    with metrics_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in rows:
-            writer.writerow(r.__dict__)
+    _write_csv_dicts(metrics_csv, fieldnames, [r.__dict__ for r in rows])
 
     worst = sorted(rows, key=lambda r: (-r.leakage, r.dice, r.case_id))[: max(1, worst_k)]
     worst_csv = out_root / "worst_failures.csv"
-    with worst_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in worst:
-            writer.writerow(r.__dict__)
+    _write_csv_dicts(worst_csv, fieldnames, [r.__dict__ for r in worst])
 
     worst_txt = out_root / "worst_failures.txt"
     worst_lines = [
@@ -307,7 +376,7 @@ def evaluate_pairs(
         f"time={r.runtime_ms:.1f}ms"
         for r in worst
     ]
-    worst_txt.write_text("\n".join(worst_lines) + "\n", encoding="utf-8")
+    _write_text_retry(worst_txt, "\n".join(worst_lines) + "\n")
 
     summary = {
         "num_cases": len(rows),
@@ -333,12 +402,13 @@ def evaluate_pairs(
     }
 
     summary_csv = out_root / "summary.csv"
-    with summary_csv.open("w", newline="", encoding="utf-8") as f:
-        s_writer = csv.writer(f)
-        s_writer.writerow(["metric", "value"])
-        for k, v in summary.items():
-            if k != "worst_failures":
-                s_writer.writerow([k, v])
+    s_buf = io.StringIO()
+    s_writer = csv.writer(s_buf, lineterminator="\n")
+    s_writer.writerow(["metric", "value"])
+    for k, v in summary.items():
+        if k != "worst_failures":
+            s_writer.writerow([k, v])
+    _write_text_retry(summary_csv, s_buf.getvalue())
 
     return summary
 
@@ -547,11 +617,15 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         cmp_csv = Path(args.out) / "hull_comparison.csv"
-        cmp_csv.parent.mkdir(parents=True, exist_ok=True)
-        with cmp_csv.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=list(comp_rows[0].keys()))
-            writer.writeheader()
-            writer.writerows(comp_rows)
+        _write_csv_dicts(cmp_csv, list(comp_rows[0].keys()), comp_rows)
+
+        if not args.no_overlays:
+            comp_dir = _write_hull_comparison_overlays(
+                Path(args.out),
+                [c[0] for c in loaded_pairs],
+                modes,
+            )
+            print(f"Saved side-by-side comparison overlays to {comp_dir}")
         return 0
 
     summary = evaluate_pairs(

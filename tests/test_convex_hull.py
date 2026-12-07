@@ -244,7 +244,6 @@ def test_evaluate_compare_hulls_cli_writes_comparison_csv(tmp_path: Path) -> Non
             "--sigma",
             "2.0",
             "--compare-hulls",
-            "--no-overlays",
         ]
     )
     assert rc == 0
@@ -272,3 +271,12 @@ def test_evaluate_compare_hulls_cli_writes_comparison_csv(tmp_path: Path) -> Non
     for mode in ("none", "per_component", "global"):
         metrics_csv = out_dir / f"hull_{mode}" / "metrics.csv"
         assert metrics_csv.is_file()
+        assert (out_dir / f"hull_{mode}" / "overlays" / "case_0.png").is_file()
+
+    comp_overlay = out_dir / "comparison_overlays" / "case_0.png"
+    assert comp_overlay.is_file()
+    stitched = cv2.imread(str(comp_overlay))
+    single = cv2.imread(str(out_dir / "hull_none" / "overlays" / "case_0.png"))
+    assert stitched is not None and single is not None
+    assert stitched.shape[1] == single.shape[1] * 3 + 8
+    assert stitched.shape[0] > single.shape[0]

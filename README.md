@@ -16,10 +16,10 @@ A downstream encryption module encrypts **only** the extracted Region of Interes
   - `two_largest_dark_regions` *(primary — frontal chest X-ray lungs)*
   - `inner_of_bone_ring` *(head CT brain inside bright skull ring)*
   - `largest_outer` *(isolated foreground / brain MRI slice / synthetic ellipse)*
-- `roi/pipeline.py`: Core `roi_mask(img, cfg)` and `extract_roi_details(img, cfg)` Pipeline A execution with asserted post-conditions.
-- `roi/extract.py`: `python -m roi.extract` CLI entrypoint.
+- `roi/pipeline.py`: Core `roi_mask(img, cfg)`, `roi_mask_with_polygons(img, cfg)`, `polygons_to_mask(...)`, `serialize_polygons(...)`, `compress_mask_zlib(...)`, and `extract_roi_details(img, cfg)` Pipeline A execution with post-cleanup convex hull wrapping (`hull="per_component"` default) and asserted post-conditions.
+- `roi/extract.py`: `python -m roi.extract` CLI entrypoint (`--hull none|per_component|global`).
 - `roi/datasets.py` & `roi/prepare_dataset.py`: Montgomery (`leftMask` + `rightMask` merge), Shenzhen (`_mask`), and Mendeley CXR discovery + `512x512` preparation (`INTER_AREA` images, `INTER_NEAREST` masks) keeping 5 full-size images for timing benchmarks.
-- `roi/evaluate.py`: Whole-organ evaluation CLI (`python -m roi.evaluate`) reporting Dice, IoU, precision, recall, **`leakage = 1 - recall`**, ROI area fraction, runtime, overlay PNGs, CSV logs, and worst-failure ranking.
+- `roi/evaluate.py`: Whole-organ evaluation CLI (`python -m roi.evaluate`) supporting `--hull` and `--compare-hulls`, reporting Dice, IoU, precision, recall, **`leakage = 1 - recall`**, ROI area fraction, compressed mask bytes (`zlib` bitmap vs `int32` polygon), runtime, overlay PNGs, CSV logs, and worst-failure ranking.
 - `roi/reference.py`: Optional Pipeline B pretrained reference wrappers (`torchxrayvision`, `HD-BET`, `TotalSegmentator`, `lungmask`) for benchmarking Pipeline A only.
 - `scripts/setup_data.py`: Cross-platform dataset bootstrapper downloading Montgomery + Shenzhen into `data/raw/` and preparing `data/combined_512/`.
 
@@ -83,25 +83,40 @@ pip install -e ".[reference-3d]"
 
 ```python
 import numpy as np
-from roi import RoiConfig, roi_mask
+from roi import RoiConfig, polygons_to_mask, roi_mask, roi_mask_with_polygons, serialize_polygons
 from roi.io import load_grayscale
 
 img = load_grayscale("chest_xray.png")
-cfg = RoiConfig(organ="lungs", log_sigma=3.0, denoise_sigma=1.2, border_px=8, margin_px=2)
+cfg = RoiConfig(
+    organ="lungs",
+    log_sigma=3.0,
+    denoise_sigma=1.2,
+    hull="per_component",  # "none" | "per_component" (default) | "global"
+    border_px=8,
+    margin_px=2,
+)
 mask = roi_mask(img, cfg)  # np.ndarray[bool], same HxW, outer 8px frame is False
+
+# Or extract hull polygons (int32, Nx2 in (x, y) order) for compact encryption storage:
+mask, polygons = roi_mask_with_polygons(img, cfg)
+payload = serialize_polygons(polygons)
+reconstructed = polygons_to_mask(
+    polygons, img.shape, margin_px=cfg.margin_px, border_px=cfg.border_px
+)  # bit-identical to `mask`
 ```
 
-**Enforced Post-Conditions (`assert` inside `roi_mask`):**
+**Enforced Post-Conditions (`assert` inside `roi_mask` / `roi_mask_with_polygons`):**
 - `mask.shape == img.shape` (`HxW`)
 - `mask.dtype == np.bool_`
+- Every polygon in `hull_polygons` is `np.int32` with shape `(N, 2)`
 - Input `img` is never modified in place (verified via pre/post digest)
 - Deterministic execution (bit-identical across repeated calls)
-- Outer `border_px` frame (top, bottom, left, right) is strictly `False`
+- Outer `border_px` frame (top, bottom, left, right) is strictly `False` (emits `UserWarning` if the convex hull + margin was clipped at `border_px`)
 
 ### 2. CLI Extraction
 
 ```bash
-python -m roi.extract --in x.png --out mask.png --organ lungs --overlay overlay.png
+python -m roi.extract --in x.png --out mask.png --organ lungs --hull per_component --overlay overlay.png
 python -m roi.extract --in brain.png --out mask.png --organ brain --border-px 8
 ```
 
@@ -133,6 +148,19 @@ Or evaluate directly against a raw Montgomery/Shenzhen directory:
 python -m roi.evaluate --dataset path/to/MontgomerySet --resize 512 --out eval_results --organ lungs
 ```
 
+Compare `hull = none / per_component / global` side by side (including `zlib` bitmap vs polygon payload sizes):
+
+```bash
+python -m roi.evaluate ^
+  --images-dir data/combined_512/images ^
+  --masks-dir data/combined_512/masks ^
+  --out eval_results/combined_hulls ^
+  --organ lungs ^
+  --sigma 3.0 ^
+  --compare-hulls ^
+  --no-overlays
+```
+
 To benchmark Pipeline A against Pipeline B (`torchxrayvision` on 2D CXRs, or `hd-bet` / `totalsegmentator` / `lungmask` on 3D NIfTI volumes):
 
 ```bash
@@ -141,8 +169,9 @@ python -m roi.evaluate --dataset data/brats_nifti --brats-nonzero --organ brain 
 ```
 
 Evaluation outputs:
-- `metrics.csv`: Per-image `dice`, `iou`, `precision`, `recall`, `leakage` (`1 - recall`), `roi_area_frac`, `gt_area_frac`, `runtime_ms`.
-- `summary.csv`: Aggregate statistics (mean/median Dice, IoU, precision, recall, mean/p95/max leakage, runtime).
+- `metrics.csv`: Per-image `dice`, `iou`, `precision`, `recall`, `leakage` (`1 - recall`), `roi_area_frac`, `gt_area_frac`, `hull_mode`, `hull_clipped`, `zlib_bitmap_bytes`, `polygon_raw_bytes`, `polygon_zlib_bytes`, `runtime_ms`.
+- `summary.csv`: Aggregate statistics (mean/median Dice, IoU, precision, recall, mean/p95/max leakage, compressed mask byte sizes, runtime).
+- `hull_comparison.csv`: Side-by-side summary across `none`, `per_component`, and `global` when `--compare-hulls` is passed.
 - `worst_failures.csv` & `worst_failures.txt`: Cases sorted by highest `leakage` (lowest recall).
 - `overlays/*.png`: Predicted contour (green), ground-truth contour (cyan), and leaked/missed organ tissue (red tint).
 - `timing_fullsize.csv`: Full-resolution runtime benchmark when `--timing-dir` is provided.
@@ -166,7 +195,20 @@ Evaluation outputs:
 | **Pipeline A (Classical LoG)** | Combined (`704`) | 0.7742 | 0.8066 | 0.6471 | 0.7735 | 0.7941 | **0.2059** | 0.2558 | **160.92 ms** |
 
 - **Full-size timing (`5` Montgomery `4020x4892` scans, Pipeline A):** mean **`20.99 s`** (`20988.14 ms`, range `17.79 s`–`28.30 s` in `combined_a`; `27.76 s` in `montgomery_a`), vs `78–161 ms` at `512x512` (~130x–350x faster after resizing).
-- **Cryptographic workload reduction:** Pipeline A isolates **~24.9%–25.8%** of pixels as ROI, leaving **~74%–75%** of background pixels unencrypted.
+- **Cryptographic workload reduction:** Without hulling, Pipeline A isolates **~24.9%–25.8%** of pixels; default `hull="per_component"` covers **~32.2%–35.6%** while cutting diagnostic leakage nearly in half.
+
+### Convex Hull Mode Comparison (`512x512`, Pipeline A, `border_px=8`, `margin_px=2`)
+
+| Dataset (`n`) | Hull Mode | Mean Dice | Precision | Recall | **Mean Leakage (`1 - Recall`)** | ROI Area Frac | Mean Runtime | `zlib` Bitmap (B) | Polygon Raw / `zlib` (B) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Montgomery (`138`) | `none` | 0.8357 | 0.8447 | 0.8396 | **0.1604** | 0.2487 | 84.64 ms | 1929.2 | 9832.4 / 3233.5 |
+| Montgomery (`138`) | **`per_component` (default)** | 0.7903 | 0.7097 | 0.9090 | **0.0910** | 0.3222 | 85.87 ms | 963.0 | **481.5 / 252.1** |
+| Montgomery (`138`) | `global` | 0.7126 | 0.5846 | 0.9319 | 0.0681 | 0.4049 | 76.71 ms | 669.0 | 276.2 / 157.3 |
+| Combined (`704`) | `none` | 0.7742 | 0.7735 | 0.7941 | **0.2059** | 0.2558 | 84.69 ms | 2357.8 | 12212.7 / 3980.9 |
+| Combined (`704`) | **`per_component` (default)** | 0.7209 | 0.6268 | 0.8816 | **0.1184** | 0.3565 | 83.79 ms | 982.5 | **468.0 / 246.4** |
+| Combined (`704`) | `global` | 0.6660 | 0.5334 | 0.9162 | 0.0838 | 0.4346 | 83.54 ms | 749.4 | 278.0 / 158.7 |
+
+- **Why `per_component` + polygon storage:** Without hulling, irregular lung contours inflate `zlib` bitmaps to `1929–2358 B` (exceeding the `2,016 B` 1-LSB budget of an `8 px` border frame on `512x512` scans). Switching to `hull="per_component"` slashes mean leakage nearly in half (`16.0% -> 9.1%` Montgomery, `20.6% -> 11.8%` Combined) with zero runtime penalty, and `int32 (N, 2)` hull polygons serialize in **`468–482 B` raw (`246–252 B` zlib)** — avoiding `global` hull's ~`40.5%–43.5%` spine/mediastinum over-encryption.
 
 ---
 
@@ -178,7 +220,8 @@ Evaluation outputs:
 
 Includes:
 - Synthetic ellipse-in-noise tests across `uint8`, `uint16`, `float32`, and both `cv2` / `skimage` contour backends (`Dice > 0.95`).
-- Post-condition checks (`HxW` shape, `bool` dtype, read-only & non-contiguous input immutability, zeroed `border_px` frame, blank-image handling).
+- Post-condition checks (`HxW` shape, `bool` dtype, `int32 (N, 2)` polygons, read-only & non-contiguous input immutability, zeroed `border_px` frame, blank-image handling).
+- Convex hull & polygon checks (`none` / `per_component` / `global` concavity and connectivity behavior, `min_area` component filtering, border-clipping `UserWarning` emission, `polygons_to_mask` exact round-trip, `serialize_polygons` / `compress_mask_zlib`, and `--compare-hulls` CSV export).
 - Determinism verification.
 - Organ strategy tests (`two_largest_dark_regions` including weak-diaphragm and white-border + `L`-marker cases, `inner_of_bone_ring`, `largest_outer`, custom registration).
 - 16-bit TIFF, `MONOCHROME1` DICOM, 3D NIfTI slice I/O, dataset prep (Montgomery merge + `512x512` resize + 5 timing files), `extract` CLI, `evaluate` CLI, and mocked Pipeline B wrapper contracts.

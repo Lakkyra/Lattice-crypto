@@ -67,6 +67,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Recall-biased safety dilation margin in pixels (default: 2).",
     )
     parser.add_argument(
+        "--hull",
+        choices=["none", "per_component", "global"],
+        default="per_component",
+        help="Convex hull mode after clean-up and before safety dilation (default: per_component).",
+    )
+    parser.add_argument(
         "--contour-backend",
         choices=["cv2", "skimage"],
         default="cv2",
@@ -83,6 +89,7 @@ def main(argv: list[str] | None = None) -> int:
         denoise_sigma=args.denoise_sigma,
         border_px=args.border_px,
         margin_px=args.margin_px,
+        hull=args.hull,
         contour_backend=args.contour_backend,
         slice_index=args.slice_index,
     )
@@ -93,9 +100,11 @@ def main(argv: list[str] | None = None) -> int:
         _save_overlay(res.img_norm, res.mask, Path(args.overlay))
 
     area_frac = float(np.mean(res.mask))
+    vert_counts = [int(p.shape[0]) for p in res.hull_polygons]
     print(
         f"Saved ROI mask to {args.out_path} "
-        f"(shape={res.mask.shape}, strategy={res.strategy_used}, roi_frac={area_frac:.4f})"
+        f"(shape={res.mask.shape}, strategy={res.strategy_used}, hull={cfg.hull}, "
+        f"hull_verts={vert_counts}, roi_frac={area_frac:.4f})"
     )
     return 0
 

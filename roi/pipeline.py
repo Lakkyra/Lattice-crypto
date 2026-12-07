@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import struct
+import warnings
+import zlib
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 from scipy import ndimage
+from skimage.measure import label as sk_label
 
 from .config import RoiConfig
 from .contours import ContourCandidate, extract_contours_with_hierarchy
@@ -18,7 +22,18 @@ from .strategies import get_strategy
 
 @dataclass(frozen=True)
 class ExtractionResult:
-    """Detailed outputs from ``extract_roi_details`` for evaluation and debugging."""
+    """Detailed outputs from ``extract_roi_details`` for evaluation and debugging.
+
+    Attributes:
+        mask: Final boolean ROI mask ``(H, W)`` after clean-up, convex hull, safety dilation,
+            and ``border_px`` frame zeroing.
+        hull_polygons: Tuple of ``int32`` ``(N, 2)`` polygon vertex arrays in ``(x, y)``
+            coordinates representing each convex hull prior to safety dilation / border clipping.
+            Empty when ``cfg.hull == "none"`` or no foreground region passes ``min_area``.
+        hull_clipped: ``True`` when zeroing the outer ``border_px`` frame clipped any pixel
+            from the (dilated) mask.
+        clipped_border_pixels: Count of ROI pixels removed by zeroing the ``border_px`` frame.
+    """
 
     mask: np.ndarray
     img_norm: np.ndarray
@@ -27,6 +42,9 @@ class ExtractionResult:
     edges: np.ndarray
     candidates: list[ContourCandidate]
     strategy_used: str
+    hull_polygons: tuple[np.ndarray, ...] = ()
+    hull_clipped: bool = False
+    clipped_border_pixels: int = 0
 
 
 def _keep_largest_components(mask: np.ndarray, max_components: int) -> np.ndarray:
@@ -46,10 +64,106 @@ def _keep_largest_components(mask: np.ndarray, max_components: int) -> np.ndarra
     return np.isin(labeled, top_labels)
 
 
-def _cleanup_mask(raw_mask: np.ndarray, cfg: RoiConfig) -> np.ndarray:
-    """Apply morphological closing, component filtering, hole filling, safety dilation, and border mask."""
+def _hull_for_binary(binary_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute convex hull polygon ``int32 (N, 2)`` and filled boolean mask for one component."""
+    h, w = binary_mask.shape
+    comp_u8 = binary_mask.astype(np.uint8)
+    cnts, _ = cv2.findContours(comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if cnts:
+        pts = np.vstack(cnts).reshape(-1, 2).astype(np.int32)
+    else:
+        pts = np.column_stack(np.nonzero(binary_mask))[:, ::-1].astype(np.int32)
+
+    if pts.shape[0] == 0:
+        return np.zeros((0, 2), dtype=np.int32), np.zeros((h, w), dtype=bool)
+
+    hull = cv2.convexHull(pts).reshape(-1, 2).astype(np.int32)
+    canvas = np.zeros((h, w), dtype=np.uint8)
+    if hull.shape[0] >= 3:
+        cv2.fillConvexPoly(canvas, hull, 1)
+    else:
+        cv2.polylines(canvas, [hull], isClosed=True, color=1, thickness=1)
+    return hull, canvas > 0
+
+
+def _apply_convex_hull(
+    mask: np.ndarray,
+    cfg: RoiConfig,
+) -> tuple[np.ndarray, tuple[np.ndarray, ...]]:
+    """Drop tiny components below ``min_area`` and apply configured convex hull mode."""
+    if not np.any(mask):
+        return mask, ()
+
+    h, w = mask.shape
+    min_area = max(16, int(round(cfg.min_region_area_frac * h * w)))
+    labeled = sk_label(mask, connectivity=2)
+    counts = np.bincount(labeled.ravel())
+    counts[0] = 0
+
+    kept_labels = sorted(
+        (lbl for lbl in range(1, int(labeled.max()) + 1) if int(counts[lbl]) >= min_area),
+        key=lambda lbl: (-int(counts[lbl]), lbl),
+    )
+    if not kept_labels:
+        return np.zeros((h, w), dtype=bool), ()
+
+    if cfg.hull == "none":
+        filtered = np.isin(labeled, kept_labels)
+        return filtered, ()
+
+    if cfg.hull == "global":
+        merged = np.isin(labeled, kept_labels)
+        hull_pts, hull_mask = _hull_for_binary(merged)
+        return hull_mask, (hull_pts,)
+
+    # cfg.hull == "per_component"
+    out_mask = np.zeros((h, w), dtype=bool)
+    polygons: list[np.ndarray] = []
+    for lbl in kept_labels:
+        hull_pts, comp_hull = _hull_for_binary(labeled == lbl)
+        if hull_pts.shape[0] > 0:
+            polygons.append(hull_pts)
+        out_mask |= comp_hull
+    return out_mask, tuple(polygons)
+
+
+def _apply_margin_and_border(
+    mask: np.ndarray,
+    margin_px: int,
+    border_px: int,
+) -> tuple[np.ndarray, int]:
+    """Apply safety dilation and zero the outer ``border_px`` frame, returning clipped pixel count."""
+    h, w = mask.shape
+    out = np.asarray(mask, dtype=bool).copy()
+    if np.any(out) and margin_px > 0:
+        k_dil = 2 * margin_px + 1
+        dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_dil, k_dil))
+        out = cv2.dilate(out.astype(np.uint8), dil_kernel) > 0
+
+    clipped_pixels = 0
+    if border_px > 0:
+        bh = min(border_px, h)
+        bw = min(border_px, w)
+        border_band = np.zeros((h, w), dtype=bool)
+        border_band[:bh, :] = True
+        border_band[h - bh :, :] = True
+        border_band[:, :bw] = True
+        border_band[:, w - bw :] = True
+        clipped_pixels = int(np.count_nonzero(out & border_band))
+        if clipped_pixels > 0:
+            out[border_band] = False
+
+    return np.asarray(out, dtype=np.bool_), clipped_pixels
+
+
+def _cleanup_mask(
+    raw_mask: np.ndarray,
+    cfg: RoiConfig,
+) -> tuple[np.ndarray, tuple[np.ndarray, ...], int]:
+    """Run clean-up, convex hull step, safety dilation, and border frame clipping."""
     h, w = raw_mask.shape
     mask = np.asarray(raw_mask, dtype=bool).copy()
+    hull_polygons: tuple[np.ndarray, ...] = ()
 
     if np.any(mask):
         if cfg.morph_close_px > 0:
@@ -59,21 +173,71 @@ def _cleanup_mask(raw_mask: np.ndarray, cfg: RoiConfig) -> np.ndarray:
 
         mask = _keep_largest_components(mask, cfg.resolved_keep_components())
         mask = np.asarray(ndimage.binary_fill_holes(mask), dtype=bool)
+        mask, hull_polygons = _apply_convex_hull(mask, cfg)
 
-        if cfg.margin_px > 0:
-            k_dil = 2 * cfg.margin_px + 1
-            dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_dil, k_dil))
-            mask = cv2.dilate(mask.astype(np.uint8), dil_kernel) > 0
+    final_mask, clipped_pixels = _apply_margin_and_border(
+        mask,
+        margin_px=cfg.margin_px,
+        border_px=cfg.border_px,
+    )
+    if clipped_pixels > 0 and cfg.hull != "none":
+        warnings.warn(
+            f"Convex hull ROI ({cfg.hull}) was clipped by {clipped_pixels} pixels "
+            f"at the border_px={cfg.border_px} steganography frame.",
+            UserWarning,
+            stacklevel=3,
+        )
 
-    if cfg.border_px > 0:
-        bh = min(cfg.border_px, h)
-        bw = min(cfg.border_px, w)
-        mask[:bh, :] = False
-        mask[h - bh :, :] = False
-        mask[:, :bw] = False
-        mask[:, w - bw :] = False
+    return final_mask, hull_polygons, clipped_pixels
 
-    return np.asarray(mask, dtype=np.bool_)
+
+def polygons_to_mask(
+    polygons: list[np.ndarray] | tuple[np.ndarray, ...],
+    shape_hw: tuple[int, int],
+    margin_px: int = 0,
+    border_px: int = 0,
+) -> np.ndarray:
+    """Reconstruct a binary mask from ``int32 (N, 2)`` hull polygons for decryption recovery."""
+    h, w = int(shape_hw[0]), int(shape_hw[1])
+    canvas = np.zeros((h, w), dtype=np.uint8)
+    for poly in polygons:
+        arr = np.asarray(poly, dtype=np.int32).reshape(-1, 2)
+        if arr.shape[0] >= 3:
+            cv2.fillConvexPoly(canvas, arr, 1)
+        elif arr.shape[0] > 0:
+            cv2.polylines(canvas, [arr], isClosed=True, color=1, thickness=1)
+    mask, _ = _apply_margin_and_border(canvas > 0, margin_px=margin_px, border_px=border_px)
+    return mask
+
+
+def extract_mask_polygons(mask: np.ndarray) -> list[np.ndarray]:
+    """Extract external contour polygons ``int32 (N, 2)`` for an arbitrary binary mask."""
+    if not np.any(mask):
+        return []
+    cnts, _ = cv2.findContours(
+        np.asarray(mask, dtype=bool).astype(np.uint8),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    polys = [c.reshape(-1, 2).astype(np.int32) for c in cnts if len(c) > 0]
+    polys.sort(key=lambda p: (-cv2.contourArea(p), int(p[:, 0].min()), int(p[:, 1].min())))
+    return polys
+
+
+def serialize_polygons(polygons: list[np.ndarray] | tuple[np.ndarray, ...]) -> bytes:
+    """Encode a list of ``int32 (N, 2)`` polygons into a compact binary payload."""
+    parts = [struct.pack("<H", len(polygons))]
+    for poly in polygons:
+        arr = np.ascontiguousarray(poly, dtype=np.int32).reshape(-1, 2)
+        parts.append(struct.pack("<H", arr.shape[0]))
+        parts.append(arr.tobytes())
+    return b"".join(parts)
+
+
+def compress_mask_zlib(mask: np.ndarray, level: int = 9) -> bytes:
+    """Pack a 2D boolean mask into 1-bit-per-pixel bytes and compress with zlib."""
+    packed = np.packbits(np.asarray(mask, dtype=bool).astype(np.uint8))
+    return zlib.compress(packed.tobytes(), level=level)
 
 
 def _input_digest(arr: np.ndarray) -> bytes:
@@ -84,14 +248,18 @@ def _input_digest(arr: np.ndarray) -> bytes:
 
 def _assert_postconditions(
     mask: np.ndarray,
+    hull_polygons: tuple[np.ndarray, ...],
     img: np.ndarray,
     before_digest: bytes,
     cfg: RoiConfig,
 ) -> None:
-    """Assert required invariants: shape, dtype, input immutability, and zeroed border frame."""
+    """Assert required invariants: shape, dtype, polygon types, immutability, and zeroed border."""
     h, w = img.shape
     assert mask.shape == (h, w), f"Expected mask shape {(h, w)}, got {mask.shape}"
     assert mask.dtype == np.bool_, f"Expected bool mask dtype, got {mask.dtype}"
+    for poly in hull_polygons:
+        assert poly.dtype == np.int32, f"Expected int32 polygon vertices, got {poly.dtype}"
+        assert poly.ndim == 2 and poly.shape[1] == 2, f"Expected (N, 2) polygon, got {poly.shape}"
     assert _input_digest(img) == before_digest, "Input image array was mutated during roi_mask()"
     if cfg.border_px > 0:
         bh = min(cfg.border_px, h)
@@ -103,7 +271,7 @@ def _assert_postconditions(
 
 
 def extract_roi_details(img: np.ndarray, cfg: RoiConfig | None = None) -> ExtractionResult:
-    """Run classical LoG ROI extraction and return the final mask plus intermediate maps."""
+    """Run classical LoG ROI extraction and return the final mask, hull polygons, and intermediates."""
     if cfg is None:
         cfg = RoiConfig()
     if not isinstance(img, np.ndarray):
@@ -135,9 +303,9 @@ def extract_roi_details(img: np.ndarray, cfg: RoiConfig | None = None) -> Extrac
     strategy_name = cfg.resolved_strategy()
     strategy_fn = get_strategy(strategy_name)
     raw_mask = strategy_fn(candidates, img_norm, log_resp, cfg)
-    final_mask = _cleanup_mask(raw_mask, cfg)
+    final_mask, hull_polygons, clipped_px = _cleanup_mask(raw_mask, cfg)
 
-    _assert_postconditions(final_mask, img, before_digest, cfg)
+    _assert_postconditions(final_mask, hull_polygons, img, before_digest, cfg)
 
     return ExtractionResult(
         mask=final_mask,
@@ -147,6 +315,9 @@ def extract_roi_details(img: np.ndarray, cfg: RoiConfig | None = None) -> Extrac
         edges=edges,
         candidates=candidates,
         strategy_used=strategy_name,
+        hull_polygons=hull_polygons,
+        hull_clipped=clipped_px > 0,
+        clipped_border_pixels=clipped_px,
     )
 
 
@@ -161,3 +332,16 @@ def roi_mask(img: np.ndarray, cfg: RoiConfig | None = None) -> np.ndarray:
         2D boolean numpy array of shape ``(H, W)`` with an outer ``border_px`` frame set to ``False``.
     """
     return extract_roi_details(img, cfg).mask
+
+
+def roi_mask_with_polygons(
+    img: np.ndarray,
+    cfg: RoiConfig | None = None,
+) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Extract binary ROI mask together with convex hull polygon vertices (``int32`` ``(N, 2)``).
+
+    The returned vertices are in ``(x, y)`` pixel coordinates suitable for compact storage
+    in the border LSB payload and exact reconstruction via :func:`polygons_to_mask`.
+    """
+    res = extract_roi_details(img, cfg)
+    return res.mask, [p.copy() for p in res.hull_polygons]

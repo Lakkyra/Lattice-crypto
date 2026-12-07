@@ -24,6 +24,8 @@ VALID_STRATEGIES: set[str] = {
     "largest_outer",
 }
 
+VALID_HULL_MODES: frozenset[str] = frozenset({"none", "per_component", "global"})
+
 
 @dataclass(frozen=True)
 class RoiConfig:
@@ -49,6 +51,8 @@ class RoiConfig:
         contour_backend: Contour tracking backend (``"cv2"`` using ``RETR_TREE`` or ``"skimage"``
             using ``find_contours``).
         morph_close_px: Morphological closing radius during mask clean-up.
+        hull: Post-cleanup convex hull mode before safety dilation (``"none"``,
+            ``"per_component"``, or ``"global"``). Default is ``"per_component"``.
         min_region_area_frac: Minimum candidate contour area as a fraction of total image pixels.
         max_region_area_frac: Maximum candidate contour area as a fraction of total image pixels.
         keep_components: Number of largest connected components to retain in clean-up. When
@@ -72,6 +76,7 @@ class RoiConfig:
     edge_close_px: int = 1
     contour_backend: str = "cv2"
     morph_close_px: int = 3
+    hull: str = "per_component"
     min_region_area_frac: float = 0.005
     max_region_area_frac: float = 0.75
     keep_components: int | None = None
@@ -98,6 +103,10 @@ class RoiConfig:
         if self.contour_backend not in {"cv2", "skimage"}:
             raise ValueError(
                 f"contour_backend must be 'cv2' or 'skimage', got {self.contour_backend!r}"
+            )
+        if self.hull not in VALID_HULL_MODES:
+            raise ValueError(
+                f"hull must be one of {sorted(VALID_HULL_MODES)}, got {self.hull!r}"
             )
         if not 0.0 <= self.min_region_area_frac < self.max_region_area_frac <= 1.0:
             raise ValueError("Require 0 <= min_region_area_frac < max_region_area_frac <= 1")

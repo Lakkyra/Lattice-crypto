@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -15,16 +17,24 @@ import numpy as np
 from .config import RoiConfig
 from .datasets import discover_cxr_cases, load_case_pair
 from .io import load_grayscale, load_mask, normalize_float01, resize_image_and_mask
-from .pipeline import roi_mask
+from .pipeline import (
+    compress_mask_zlib,
+    extract_mask_polygons,
+    extract_roi_details,
+    roi_mask,
+    serialize_polygons,
+)
 
 
 @dataclass(frozen=True)
 class CaseMetrics:
-    """Per-sample segmentation and runtime metrics."""
+    """Per-sample segmentation, runtime, and compressed mask size metrics."""
 
     case_id: str
     height: int
     width: int
+    hull_mode: str
+    hull_clipped: int
     dice: float
     iou: float
     precision: float
@@ -32,6 +42,9 @@ class CaseMetrics:
     leakage: float
     roi_area_frac: float
     gt_area_frac: float
+    zlib_bitmap_bytes: int
+    polygon_raw_bytes: int
+    polygon_zlib_bytes: int
     runtime_ms: float
     image_path: str
     mask_path: str
@@ -187,14 +200,29 @@ def evaluate_pairs(
     overlays_dir = out_root / "overlays"
 
     rows: list[CaseMetrics] = []
+    use_details = file_predictor is None and predictor is roi_mask
     for case_id, img, gt_mask, img_src, mask_src in pairs:
+        hull_clipped = False
+        hull_polys: tuple[np.ndarray, ...] = ()
         t0 = time.perf_counter()
         if file_predictor is not None:
             pred_mask = file_predictor(Path(img_src), img.shape[:2], cfg)
+        elif use_details:
+            res = extract_roi_details(img, cfg)
+            pred_mask = res.mask
+            hull_clipped = res.hull_clipped
+            hull_polys = res.hull_polygons
         else:
             assert predictor is not None
             pred_mask = predictor(img, cfg)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        polys_for_size = (
+            list(hull_polys) if (use_details and cfg.hull != "none") else extract_mask_polygons(pred_mask)
+        )
+        zlib_bmp_len = len(compress_mask_zlib(pred_mask))
+        raw_poly_bytes = serialize_polygons(polys_for_size)
+        zlib_poly_len = len(zlib.compress(raw_poly_bytes, level=9))
 
         m = compute_metrics(pred_mask, gt_mask)
         rows.append(
@@ -202,6 +230,8 @@ def evaluate_pairs(
                 case_id=case_id,
                 height=img.shape[0],
                 width=img.shape[1],
+                hull_mode=cfg.hull,
+                hull_clipped=int(hull_clipped),
                 dice=m["dice"],
                 iou=m["iou"],
                 precision=m["precision"],
@@ -209,6 +239,9 @@ def evaluate_pairs(
                 leakage=m["leakage"],
                 roi_area_frac=m["roi_area_frac"],
                 gt_area_frac=m["gt_area_frac"],
+                zlib_bitmap_bytes=zlib_bmp_len,
+                polygon_raw_bytes=len(raw_poly_bytes),
+                polygon_zlib_bytes=zlib_poly_len,
                 runtime_ms=elapsed_ms,
                 image_path=img_src,
                 mask_path=mask_src,
@@ -236,6 +269,8 @@ def evaluate_pairs(
         "case_id",
         "height",
         "width",
+        "hull_mode",
+        "hull_clipped",
         "dice",
         "iou",
         "precision",
@@ -243,6 +278,9 @@ def evaluate_pairs(
         "leakage",
         "roi_area_frac",
         "gt_area_frac",
+        "zlib_bitmap_bytes",
+        "polygon_raw_bytes",
+        "polygon_zlib_bytes",
         "runtime_ms",
         "image_path",
         "mask_path",
@@ -264,13 +302,17 @@ def evaluate_pairs(
     worst_txt = out_root / "worst_failures.txt"
     worst_lines = [
         f"{r.case_id}: leakage={r.leakage:.4f}, dice={r.dice:.4f}, iou={r.iou:.4f}, "
-        f"recall={r.recall:.4f}, roi_frac={r.roi_area_frac:.4f}, time={r.runtime_ms:.1f}ms"
+        f"recall={r.recall:.4f}, roi_frac={r.roi_area_frac:.4f}, "
+        f"bmp_B={r.zlib_bitmap_bytes}, poly_B={r.polygon_raw_bytes}({r.polygon_zlib_bytes}z), "
+        f"time={r.runtime_ms:.1f}ms"
         for r in worst
     ]
     worst_txt.write_text("\n".join(worst_lines) + "\n", encoding="utf-8")
 
     summary = {
         "num_cases": len(rows),
+        "hull_mode": cfg.hull,
+        "hull_clipped_count": int(sum(r.hull_clipped for r in rows)),
         "mean_dice": float(np.mean([r.dice for r in rows])),
         "median_dice": float(np.median([r.dice for r in rows])),
         "mean_iou": float(np.mean([r.iou for r in rows])),
@@ -280,6 +322,9 @@ def evaluate_pairs(
         "p95_leakage": float(np.percentile([r.leakage for r in rows], 95)),
         "max_leakage": float(np.max([r.leakage for r in rows])),
         "mean_roi_area_frac": float(np.mean([r.roi_area_frac for r in rows])),
+        "mean_zlib_bitmap_bytes": float(np.mean([r.zlib_bitmap_bytes for r in rows])),
+        "mean_polygon_raw_bytes": float(np.mean([r.polygon_raw_bytes for r in rows])),
+        "mean_polygon_zlib_bytes": float(np.mean([r.polygon_zlib_bytes for r in rows])),
         "mean_runtime_ms": float(np.mean([r.runtime_ms for r in rows])),
         "median_runtime_ms": float(np.median([r.runtime_ms for r in rows])),
         "metrics_csv": str(metrics_csv),
@@ -355,6 +400,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--denoise-sigma", type=float, default=1.0, help="Gaussian denoise sigma.")
     parser.add_argument("--border-px", type=int, default=8, help="Steganography border pixels (default: 8).")
     parser.add_argument("--margin-px", type=int, default=2, help="Safety dilation margin (default: 2).")
+    parser.add_argument(
+        "--hull",
+        choices=["none", "per_component", "global"],
+        default="per_component",
+        help="Convex hull mode (default: per_component).",
+    )
+    parser.add_argument(
+        "--compare-hulls",
+        action="store_true",
+        help="Run evaluation across hull=none, per_component, and global and write hull_comparison.csv.",
+    )
     parser.add_argument("--resize", type=int, default=None, help="Optional square resize (e.g. 512).")
     parser.add_argument("--slice-index", type=int, default=None, help="2D slice index for NIfTI volumes.")
     parser.add_argument("--timing-dir", default=None, help="Optional directory of full-size timing images.")
@@ -381,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
         denoise_sigma=args.denoise_sigma,
         border_px=args.border_px,
         margin_px=args.margin_px,
+        hull=args.hull,
         slice_index=args.slice_index,
     )
 
@@ -446,6 +503,57 @@ def main(argv: list[str] | None = None) -> int:
 
         file_predictor = _nifti_file_predictor
 
+    if args.compare_hulls:
+        modes = ["none", "per_component", "global"]
+        comp_rows: list[dict[str, object]] = []
+        for mode in modes:
+            mode_cfg = dataclasses.replace(cfg, hull=mode)
+            mode_out = Path(args.out) / f"hull_{mode}"
+            summary = evaluate_pairs(
+                pairs=loaded_pairs,
+                out_dir=mode_out,
+                cfg=mode_cfg,
+                predictor=predictor,
+                file_predictor=file_predictor,
+                worst_k=args.worst_k,
+                save_overlays=not args.no_overlays,
+            )
+            comp_rows.append(
+                {
+                    "hull_mode": mode,
+                    "num_cases": summary["num_cases"],
+                    "mean_dice": summary["mean_dice"],
+                    "median_dice": summary["median_dice"],
+                    "mean_iou": summary["mean_iou"],
+                    "mean_precision": summary["mean_precision"],
+                    "mean_recall": summary["mean_recall"],
+                    "mean_leakage": summary["mean_leakage"],
+                    "p95_leakage": summary["p95_leakage"],
+                    "mean_roi_area_frac": summary["mean_roi_area_frac"],
+                    "mean_zlib_bitmap_bytes": summary["mean_zlib_bitmap_bytes"],
+                    "mean_polygon_raw_bytes": summary["mean_polygon_raw_bytes"],
+                    "mean_polygon_zlib_bytes": summary["mean_polygon_zlib_bytes"],
+                    "hull_clipped_count": summary["hull_clipped_count"],
+                    "mean_runtime_ms": summary["mean_runtime_ms"],
+                }
+            )
+            print(
+                f"hull={mode:13s} | Dice={summary['mean_dice']:.4f} | "
+                f"Prec={summary['mean_precision']:.4f} | Rec={summary['mean_recall']:.4f} | "
+                f"Leak={summary['mean_leakage']:.4f} | ROI={summary['mean_roi_area_frac']:.4f} | "
+                f"ZlibBmp={summary['mean_zlib_bitmap_bytes']:.1f}B | "
+                f"Poly={summary['mean_polygon_raw_bytes']:.1f}B({summary['mean_polygon_zlib_bytes']:.1f}Bz) | "
+                f"Time={summary['mean_runtime_ms']:.2f}ms"
+            )
+
+        cmp_csv = Path(args.out) / "hull_comparison.csv"
+        cmp_csv.parent.mkdir(parents=True, exist_ok=True)
+        with cmp_csv.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(comp_rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(comp_rows)
+        return 0
+
     summary = evaluate_pairs(
         pairs=loaded_pairs,
         out_dir=args.out,
@@ -457,11 +565,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     print(
-        f"Evaluated {summary['num_cases']} cases | "
+        f"Evaluated {summary['num_cases']} cases (hull={cfg.hull}) | "
         f"Dice={summary['mean_dice']:.4f} | IoU={summary['mean_iou']:.4f} | "
         f"Precision={summary['mean_precision']:.4f} | Recall={summary['mean_recall']:.4f} | "
         f"Leakage={summary['mean_leakage']:.4f} (p95={summary['p95_leakage']:.4f}) | "
         f"ROI_frac={summary['mean_roi_area_frac']:.4f} | "
+        f"ZlibBmp={summary['mean_zlib_bitmap_bytes']:.1f}B | "
+        f"Poly={summary['mean_polygon_raw_bytes']:.1f}B({summary['mean_polygon_zlib_bytes']:.1f}Bz) | "
         f"Time={summary['mean_runtime_ms']:.2f}ms"
     )
     print("Worst failures (highest leakage):")

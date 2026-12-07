@@ -200,16 +200,18 @@ Evaluation outputs:
 
 ### Convex Hull Mode Comparison (`512x512`, Pipeline A, `border_px=8`, `margin_px=2`)
 
-| Dataset (`n`) | Hull Mode | Mean Dice | Precision | Recall | **Mean Leakage (`1 - Recall`)** | ROI Area Frac | Mean Runtime | `zlib` Bitmap (B) | Polygon Raw / `zlib` (B) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Montgomery (`138`) | `none` | 0.8357 | 0.8447 | 0.8396 | **0.1604** | 0.2487 | 84.64 ms | 1929.2 | 9832.4 / 3233.5 |
-| Montgomery (`138`) | **`per_component` (default)** | 0.7903 | 0.7097 | 0.9090 | **0.0910** | 0.3222 | 85.87 ms | 963.0 | **481.5 / 252.1** |
-| Montgomery (`138`) | `global` | 0.7126 | 0.5846 | 0.9319 | 0.0681 | 0.4049 | 76.71 ms | 669.0 | 276.2 / 157.3 |
-| Combined (`704`) | `none` | 0.7742 | 0.7735 | 0.7941 | **0.2059** | 0.2558 | 84.69 ms | 2357.8 | 12212.7 / 3980.9 |
-| Combined (`704`) | **`per_component` (default)** | 0.7209 | 0.6268 | 0.8816 | **0.1184** | 0.3565 | 83.79 ms | 982.5 | **468.0 / 246.4** |
-| Combined (`704`) | `global` | 0.6660 | 0.5334 | 0.9162 | 0.0838 | 0.4346 | 83.54 ms | 749.4 | 278.0 / 158.7 |
+| Dataset (`n`) | Hull Mode | Mean Dice | Precision | Recall | **Mean Leakage (`1 - Recall`)** | **`p95` Leakage** | ROI Area Frac | Mean Runtime | `zlib` Bitmap (B) | Polygon Raw / `zlib` (B) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Montgomery (`138`) | `none` | 0.8576 | 0.8500 | 0.8702 | **0.1298** | 0.2712 | 0.2606 | 82.05 ms | 1990.4 | 10191.0 / 3350.7 |
+| Montgomery (`138`) | **`per_component` (default)** | 0.8106 | 0.7146 | 0.9441 | **0.0559** | **0.1557** | 0.3379 | 81.76 ms | 985.3 | **487.7 / 255.4** |
+| Montgomery (`138`) | `global` | 0.7215 | 0.5801 | 0.9598 | 0.0402 | 0.1076 | 0.4223 | 79.29 ms | 666.7 | 280.8 / 159.6 |
+| Combined (`704`) | `none` | 0.8000 | 0.7759 | 0.8358 | **0.1642** | 0.3242 | 0.2728 | 85.27 ms | 2512.9 | 13092.3 / 4261.3 |
+| Combined (`704`) | **`per_component` (default)** | 0.7403 | 0.6240 | 0.9302 | **0.0698** | **0.2029** | 0.3835 | 85.82 ms | 1002.4 | **469.0 / 247.4** |
+| Combined (`704`) | `global` | 0.6756 | 0.5287 | 0.9516 | 0.0484 | 0.1452 | 0.4572 | 86.90 ms | 736.0 | 282.6 / 160.9 |
 
-- **Why `per_component` + polygon storage:** Without hulling, irregular lung contours inflate `zlib` bitmaps to `1929–2358 B` (exceeding the `2,016 B` 1-LSB budget of an `8 px` border frame on `512x512` scans). Switching to `hull="per_component"` slashes mean leakage nearly in half (`16.0% -> 9.1%` Montgomery, `20.6% -> 11.8%` Combined) with zero runtime penalty, and `int32 (N, 2)` hull polygons serialize in **`468–482 B` raw (`246–252 B` zlib)** — avoiding `global` hull's ~`40.5%–43.5%` spine/mediastinum over-encryption.
+- **Why `per_component` + polygon storage + Tier-2 fixes:**
+  - Without hulling, irregular contours inflate `zlib` bitmaps to `1990–2513 B` (exceeding the `2,016 B` 1-LSB budget of an `8 px` border frame at `512x512`).
+  - Default `hull="per_component"` plus classical failure-mode hardening (corner-pixel gating, spine-column splitting of merged bilateral lungs, darkness-scored aligned lobe bridging, border-bridge breaking, and unilateral midline symmetry recovery) achieves **`94.4%` recall (`0.0559` mean leakage, `0.1557` p95)** on Montgomery and **`93.0%` recall (`0.0698` mean leakage, `0.2029` p95)** on Combined in **`82–86 ms`**, while storing `int32 (N, 2)` hull polygons in **`469–488 B` raw (`247–255 B` zlib)** without `global` hull's `42.2%–45.7%` spine over-encryption.
 
 ---
 
@@ -222,9 +224,9 @@ Evaluation outputs:
 Includes:
 - Synthetic ellipse-in-noise tests across `uint8`, `uint16`, `float32`, and both `cv2` / `skimage` contour backends (`Dice > 0.95`).
 - Post-condition checks (`HxW` shape, `bool` dtype, `int32 (N, 2)` polygons, read-only & non-contiguous input immutability, zeroed `border_px` frame, blank-image handling).
-- Convex hull & polygon checks (`none` / `per_component` / `global` concavity and connectivity behavior, `min_area` component filtering, border-clipping `UserWarning` emission, `polygons_to_mask` exact round-trip, `serialize_polygons` / `compress_mask_zlib`, and `--compare-hulls` CSV export).
+- Convex hull & polygon checks (`none` / `per_component` / `global` concavity and connectivity behavior, `min_area` component filtering, border-clipping `UserWarning` emission, `polygons_to_mask` exact round-trip, `serialize_polygons` / `compress_mask_zlib`, and `--compare-hulls` CSV + comparison overlay export).
 - Determinism verification.
-- Organ strategy tests (`two_largest_dark_regions` including weak-diaphragm and white-border + `L`-marker cases, `inner_of_bone_ring`, `largest_outer`, custom registration).
+- Organ strategy tests (`two_largest_dark_regions` including weak-diaphragm, white-border + `L`-marker, rib-split lobe bridging, unilateral opacity symmetry recovery, and merged-bilateral spine splitting; `inner_of_bone_ring`; `largest_outer`; custom registration).
 - 16-bit TIFF, `MONOCHROME1` DICOM, 3D NIfTI slice I/O, dataset prep (Montgomery merge + `512x512` resize + 5 timing files), `extract` CLI, `evaluate` CLI, and mocked Pipeline B wrapper contracts.
 
 ---

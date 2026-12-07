@@ -171,3 +171,50 @@ def test_custom_pluggable_strategy_registration() -> None:
     assert mask.shape == (100, 120)
     assert np.count_nonzero(mask) > 0
     assert not np.any(mask[:8, :])
+
+
+def test_two_largest_dark_regions_rib_split_retains_both_lobes() -> None:
+    """Rib ridge splitting one lung into upper/lower lobes retains both lobes rather than dropping one."""
+    img, gt_lungs = _make_synthetic_cxr(shape=(512, 512), weak_diaphragm=False, seed=71)
+    # Paint a bright 16 px horizontal bar across only the right-side (viewer-left=False, left lung) lobe.
+    rib_split = img.copy()
+    rib_split[220:236, 260:420] = 225
+
+    cfg = RoiConfig(organ="lungs", log_sigma=3.0, denoise_sigma=1.2, margin_px=2, border_px=8)
+    pred = roi_mask(rib_split, cfg)
+    metrics = compute_metrics(pred, gt_lungs)
+    assert metrics["dice"] > 0.75, f"Rib-split CXR Dice too low: {metrics}"
+    assert metrics["leakage"] < 0.15, f"Rib-split lobe lost: {metrics}"
+
+
+def test_two_largest_dark_regions_unilateral_opacity_symmetry() -> None:
+    """Severe unilateral opacification recovers contralateral lung coverage via midline symmetry."""
+    img, gt_lungs = _make_synthetic_cxr(shape=(512, 512), weak_diaphragm=False, seed=83)
+    h, w = img.shape
+    opacified = img.copy()
+    # Replace viewer-right lung (gt[:, w//2:]) with near-torso tissue intensity (~0.68 = 173).
+    right_lung_gt = gt_lungs.copy()
+    right_lung_gt[:, : w // 2] = False
+    opacified[right_lung_gt] = 175
+
+    cfg = RoiConfig(organ="lungs", log_sigma=3.0, denoise_sigma=1.2, margin_px=2, border_px=8)
+    pred = roi_mask(opacified, cfg)
+    metrics = compute_metrics(pred, gt_lungs)
+    assert np.count_nonzero(pred[:, w // 2 :]) > 0.05 * h * w
+    assert metrics["leakage"] < 0.25, f"Unilateral opacity symmetry failed: {metrics}"
+
+
+def test_two_largest_dark_regions_merged_bilateral_splits_at_spine() -> None:
+    """Merged bilateral dark lungs spanning across midline split cleanly at the spine into 2 hulls."""
+    from roi import roi_mask_with_polygons
+
+    img, gt_lungs = _make_synthetic_cxr(shape=(512, 512), weak_diaphragm=True, seed=91)
+    bridged = img.copy()
+    # Bridge upper apices lightly across midline while spine center remains brighter than lung wings.
+    bridged[175:195, 220:292] = 75
+
+    cfg = RoiConfig(organ="lungs", log_sigma=3.0, denoise_sigma=1.2, margin_px=2, border_px=8)
+    pred, polys = roi_mask_with_polygons(bridged, cfg)
+    metrics = compute_metrics(pred, gt_lungs)
+    assert len(polys) == 2
+    assert metrics["leakage"] < 0.15, f"Merged bilateral leakage too high: {metrics}"

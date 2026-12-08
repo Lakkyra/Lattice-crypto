@@ -32,3 +32,4 @@ jobs:
           uv run --no-sync python -m roi.prepare_dataset --help
           uv run --no-sync python -m roi.evaluate --help
           uv run --no-sync python scripts/setup_data.py --help
+          uv run --no-sync python -m pqc --help

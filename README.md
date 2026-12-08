@@ -21,6 +21,7 @@ A downstream encryption module encrypts **only** the extracted Region of Interes
 - `roi/datasets.py` & `roi/prepare_dataset.py`: Montgomery (`leftMask` + `rightMask` merge), Shenzhen (`_mask`), and Mendeley CXR discovery + `512x512` preparation (`INTER_AREA` images, `INTER_NEAREST` masks) keeping 5 full-size images for timing benchmarks.
 - `roi/evaluate.py`: Whole-organ evaluation CLI (`python -m roi.evaluate`) supporting `--hull` and `--compare-hulls`, reporting Dice, IoU, precision, recall, **`leakage = 1 - recall`**, ROI area fraction, compressed mask bytes (`zlib` bitmap vs `int32` polygon), runtime, overlay PNGs, CSV logs, and worst-failure ranking.
 - `roi/reference.py`: Optional Pipeline B pretrained reference wrappers (`torchxrayvision`, `HD-BET`, `TotalSegmentator`, `lungmask`) for benchmarking Pipeline A only.
+- `pqc/`: Post-quantum **ML-KEM (FIPS 203)** key-exchange module (`kem.py`, `kdf.py`, `header.py`, `keyfile.py`, `csqm_key.py`, `session.py`, `cli.py`) establishing shared secrets, HKDF-SHA256 subkeys, HMAC-authenticated headers, and validated CSQM chaotic parameters (see [docs/pqc_key_exchange.md](docs/pqc_key_exchange.md)).
 - `scripts/setup_data.py`: Cross-platform dataset bootstrapper downloading Montgomery + Shenzhen into `data/raw/` and preparing `data/combined_512/`.
 
 ---
@@ -215,6 +216,31 @@ Evaluation outputs:
 
 ---
 
+## Post-Quantum Key Exchange (`pqc`)
+
+Establish ML-KEM-512 / **768** *(default)* / 1024 session keys, HKDF-SHA256 domain-separated subkeys, HMAC-authenticated border headers (`1,145 B` embedded or `89 B` out-of-band), and Lyapunov-validated CSQM parameters:
+
+```python
+from pqc import establish_session, recover_session
+
+session = establish_session(recipient_pub_key, param="ML-KEM-768", embed_ct=True)
+recovered = recover_session(recipient_priv_key, session.header_bytes)
+assert recovered.keys == session.keys and recovered.csqm == session.csqm
+```
+
+CLI:
+```bash
+python -m pqc keygen --param ML-KEM-768 --out-dir keys/
+python -m pqc encapsulate --pub keys/recipient.pqpub --out header.bin
+python -m pqc decapsulate --priv keys/recipient.pqkey --header header.bin
+python -m pqc info --header header.bin --budget
+python -m pqc bench --iters 20
+```
+
+See [docs/pqc_key_exchange.md](docs/pqc_key_exchange.md) for the full design, FIPS 203 parameter table, border capacity budget, CSQM Lyapunov validation, and threat model (including `kyber-py` non-constant-time and floating-point determinism caveats).
+
+---
+
 ## Tests
 
 ```bash
@@ -222,6 +248,7 @@ Evaluation outputs:
 ```
 
 Includes:
+- Post-quantum ML-KEM key exchange tests (`tests/test_pqc_*.py`): NIST ACVP FIPS 203 Known-Answer Vectors (`ML-KEM-512/768/1024`), input validation & implicit-rejection + MAC failure handling, HKDF transcript binding & redacted `__repr__`, header fuzzing & border budget checks, passphrase-protected keyfiles, 220-session CSQM Lyapunov validation (`@pytest.mark.slow`), keystream repeatability, CLI end-to-end tests, and optional `liboqs` interop.
 - Synthetic ellipse-in-noise tests across `uint8`, `uint16`, `float32`, and both `cv2` / `skimage` contour backends (`Dice > 0.95`).
 - Post-condition checks (`HxW` shape, `bool` dtype, `int32 (N, 2)` polygons, read-only & non-contiguous input immutability, zeroed `border_px` frame, blank-image handling).
 - Convex hull & polygon checks (`none` / `per_component` / `global` concavity and connectivity behavior, `min_area` component filtering, border-clipping `UserWarning` emission, `polygons_to_mask` exact round-trip, `serialize_polygons` / `compress_mask_zlib`, and `--compare-hulls` CSV + comparison overlay export).

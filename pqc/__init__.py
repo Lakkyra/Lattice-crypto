@@ -62,6 +62,7 @@ from .keyfile import (
     save_private_key,
     save_public_key,
 )
+from .session import PqcSession, establish_session, generate_keypair, recover_session
 
 __all__ = [
     "BackendUnavailableError",
@@ -93,6 +94,7 @@ __all__ = [
     "PRIVATE_EXT",
     "PUBLIC_EXT",
     "PqcError",
+    "PqcSession",
     "PrivateKey",
     "PublicKey",
     "SALT_BYTES",
@@ -105,17 +107,20 @@ __all__ = [
     "csqm_step",
     "derive_csqm_key",
     "derive_keys",
+    "establish_session",
     "estimate_csqm_lyapunov",
     "fits_in_border",
     "format_capacity_budget_table",
     "format_short_fingerprint",
     "generate_csqm_keystream",
+    "generate_keypair",
     "get_backend",
     "liboqs_available",
     "load_private_key",
     "load_public_key",
     "make_salt",
     "public_key_fingerprint",
+    "recover_session",
     "resolve_param",
     "save_private_key",
     "save_public_key",

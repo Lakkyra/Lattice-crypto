@@ -16,6 +16,8 @@ dependencies = [
     "pydicom>=2.4",
     "nibabel>=5.2",
     "matplotlib>=3.8",
+    "kyber-py>=1.2.0",
+    "cryptography>=51.0.1",
 ]
 
 [project.optional-dependencies]
@@ -33,9 +35,12 @@ reference-3d = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["roi*"]
+include = ["roi*", "pqc*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+markers = [
+    "slow: marks slow statistical or CSQM Lyapunov sweep tests (deselect with '-m \"not slow\"')",
+]

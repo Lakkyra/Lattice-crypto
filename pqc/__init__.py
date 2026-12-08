@@ -2,6 +2,18 @@
 
 from __future__ import annotations
 
+from .csqm_key import (
+    CSQM_A_RANGE,
+    CSQM_B_RANGE,
+    CSQM_C_RANGE,
+    CSQM_IC_RANGE,
+    DEFAULT_CSQM_TRANSIENT,
+    CsqmKey,
+    csqm_step,
+    derive_csqm_key,
+    estimate_csqm_lyapunov,
+    generate_csqm_keystream,
+)
 from .exceptions import (
     BackendUnavailableError,
     ChaosKeyDerivationError,
@@ -53,8 +65,14 @@ from .keyfile import (
 
 __all__ = [
     "BackendUnavailableError",
+    "CSQM_A_RANGE",
+    "CSQM_B_RANGE",
+    "CSQM_C_RANGE",
+    "CSQM_IC_RANGE",
     "ChaosKeyDerivationError",
+    "CsqmKey",
     "DEFAULT_BACKEND",
+    "DEFAULT_CSQM_TRANSIENT",
     "DEFAULT_KEM_PARAM",
     "DerivedKeys",
     "FLAG_OUT_OF_BAND_CT",
@@ -84,10 +102,14 @@ __all__ = [
     "capacity_budget_rows",
     "compute_ct_digest",
     "compute_header_mac",
+    "csqm_step",
+    "derive_csqm_key",
     "derive_keys",
+    "estimate_csqm_lyapunov",
     "fits_in_border",
     "format_capacity_budget_table",
     "format_short_fingerprint",
+    "generate_csqm_keystream",
     "get_backend",
     "liboqs_available",
     "load_private_key",

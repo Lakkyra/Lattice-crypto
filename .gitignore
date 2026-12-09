@@ -7,3 +7,6 @@ dist/
 build/
 eval_results/
 data/
+keys/
+*.pqkey
+*.pqpub

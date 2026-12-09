@@ -84,8 +84,57 @@ class RoiConfig:
     enable_dark_fallback: bool = True
     slice_axis: int = 2
     slice_index: int | None = None
+    roi_policy: str = "organ"
+    modality: str = "auto"
+    ct_body_hu: float = -500.0
+    ct_lung_hu: float = -320.0
+    remove_couch: bool = False
+    border_policy: str | None = None
+    hull_policy: str | None = None
+    min_component_area_frac: float = 0.005
+    body_qa_range: tuple[float, float] = (0.05, 0.98)
+    solidity_hull_threshold: float = 0.80
+
+    def resolved_border_policy(self) -> str:
+        """Resolve effective border handling policy (``'clear'`` for organ, ``'none'`` for body)."""
+        if self.border_policy is not None:
+            return self.border_policy
+        return "clear" if self.roi_policy == "organ" else "none"
+
+    def resolved_hull_policy(self) -> str:
+        """Resolve effective solidity-gated convex hull policy for policy extractors."""
+        if self.hull_policy is not None:
+            return self.hull_policy
+        return "auto"
+
+    def _validate_policy_fields(self) -> None:
+        """Validate ROI policy, modality, border, hull, and area bounds."""
+        if self.roi_policy not in ("organ", "body"):
+            raise ValueError(f"Unsupported roi_policy={self.roi_policy!r}; expected 'organ' or 'body'")
+        if self.modality not in ("auto", "xray", "ct"):
+            raise ValueError(f"Unsupported modality={self.modality!r}; expected 'auto', 'xray', or 'ct'")
+        if self.border_policy is not None and self.border_policy not in ("clear", "none"):
+            raise ValueError(
+                f"Unsupported border_policy={self.border_policy!r}; expected 'clear' or 'none'"
+            )
+        if self.hull_policy is not None and self.hull_policy not in ("auto", "always", "never"):
+            raise ValueError(
+                f"Unsupported hull_policy={self.hull_policy!r}; expected 'auto', 'always', or 'never'"
+            )
+        if not (0.0 <= self.min_component_area_frac < 1.0):
+            raise ValueError(
+                f"min_component_area_frac must be in [0, 1), got {self.min_component_area_frac}"
+            )
+        lo_qa, hi_qa = self.body_qa_range
+        if not (0.0 <= lo_qa < hi_qa <= 1.0):
+            raise ValueError(f"Invalid body_qa_range={self.body_qa_range!r}; expected 0 <= lo < hi <= 1")
+        if not (0.0 < self.solidity_hull_threshold <= 1.0):
+            raise ValueError(
+                f"solidity_hull_threshold must be in (0, 1], got {self.solidity_hull_threshold}"
+            )
 
     def __post_init__(self) -> None:
+        self._validate_policy_fields()
         if self.border_px < 0:
             raise ValueError(f"border_px must be >= 0, got {self.border_px}")
         if self.margin_px < 0:

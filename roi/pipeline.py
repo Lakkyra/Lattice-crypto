@@ -261,7 +261,7 @@ def _assert_postconditions(
         assert poly.dtype == np.int32, f"Expected int32 polygon vertices, got {poly.dtype}"
         assert poly.ndim == 2 and poly.shape[1] == 2, f"Expected (N, 2) polygon, got {poly.shape}"
     assert _input_digest(img) == before_digest, "Input image array was mutated during roi_mask()"
-    if cfg.border_px > 0:
+    if cfg.border_px > 0 and cfg.resolved_border_policy() == "clear":
         bh = min(cfg.border_px, h)
         bw = min(cfg.border_px, w)
         assert not np.any(mask[:bh, :]), "Top border frame contains True pixels"
@@ -270,12 +270,122 @@ def _assert_postconditions(
         assert not np.any(mask[:, w - bw :]), "Right border frame contains True pixels"
 
 
+def _mask_solidity_and_inflation(mask: np.ndarray) -> tuple[float, float]:
+    """Compute area-weighted solidity and hull inflation over foreground components."""
+    if not np.any(mask):
+        return 1.0, 1.0
+    from skimage import measure
+
+    props = measure.regionprops(measure.label(mask, connectivity=2))
+    if not props:
+        return 1.0, 1.0
+    total_area = sum(int(p.area) for p in props)
+    total_hull = sum(max(int(p.area), int(np.count_nonzero(p.image_convex))) for p in props)
+    solidity = float(total_area / total_hull) if total_hull > 0 else 1.0
+    inflation = float(total_hull / total_area) if total_area > 0 else 1.0
+    return solidity, inflation
+
+
+def _extract_policy_result(
+    img: np.ndarray,
+    cfg: RoiConfig,
+    dicom_modality: str | None = None,
+) -> tuple[ExtractionResult, dict[str, object]]:
+    """Run ``body`` or CT ``organ`` policy and adapt to ``ExtractionResult``."""
+    from .policies import (
+        extract_body_roi,
+        extract_ct_lungs_roi,
+        prepare_2d_array,
+        resolve_modality,
+    )
+
+    arr2d = prepare_2d_array(img, cfg)
+    h, w = arr2d.shape
+    before_digest = _input_digest(img)
+    modality, in_hu = resolve_modality(arr2d, cfg, dicom_modality=dicom_modality)
+
+    if cfg.roi_policy == "body":
+        res = extract_body_roi(arr2d, cfg, dicom_modality=dicom_modality)
+        strategy_used = f"body_{modality}"
+    elif modality == "ct" and in_hu and cfg.organ == "lungs" and cfg.strategy is None:
+        res = extract_ct_lungs_roi(arr2d, cfg, dicom_modality=dicom_modality)
+        strategy_used = "ct_lungs"
+    else:
+        raise RuntimeError("_extract_policy_result called for classical LoG organ path")
+
+    mask = res.mask
+    hull_polygons = extract_mask_polygons(mask) if (np.any(mask) and not res.qa_failed) else ()
+
+    # Allow full-image fail-closed mask even if border_policy=='clear', else enforce postconditions.
+    assert mask.shape == (h, w)
+    assert mask.dtype == np.bool_
+    assert _input_digest(img) == before_digest, "Input image array was mutated during roi_mask()"
+    if not res.qa_failed and cfg.border_px > 0 and cfg.resolved_border_policy() == "clear":
+        bh = min(cfg.border_px, h)
+        bw = min(cfg.border_px, w)
+        assert not np.any(mask[:bh, :])
+        assert not np.any(mask[h - bh :, :])
+        assert not np.any(mask[:, :bw])
+        assert not np.any(mask[:, w - bw :])
+
+    empty_float = np.zeros((h, w), dtype=np.float64)
+    empty_bool = np.zeros((h, w), dtype=bool)
+    clipped_px = 0
+    if res.in_hu:
+        arr_clip = np.clip(np.nan_to_num(arr2d.astype(np.float64), nan=-1000.0), -1000.0, 400.0)
+        display_norm = (arr_clip + 1000.0) / 1400.0
+    else:
+        display_norm = normalize_float01(arr2d, clip_percentiles=(1.0, 99.5))
+    ext = ExtractionResult(
+        mask=mask,
+        img_norm=display_norm,
+        denoised=empty_float,
+        log_response=empty_float,
+        edges=empty_bool,
+        candidates=[],
+        strategy_used=strategy_used,
+        hull_polygons=hull_polygons,
+        hull_clipped=False,
+        clipped_border_pixels=clipped_px,
+    )
+    qa = {
+        "modality": res.modality,
+        "in_hu": res.in_hu,
+        "roi_fraction": res.roi_fraction,
+        "solidity": res.solidity,
+        "hull_inflation": res.hull_inflation,
+        "touches_border": res.touches_border,
+        "border_pixel_frac": res.border_pixel_frac,
+        "qa_failed": res.qa_failed,
+        "qa_reason": res.qa_reason,
+    }
+    return ext, qa
+
+
 def extract_roi_details(img: np.ndarray, cfg: RoiConfig | None = None) -> ExtractionResult:
-    """Run classical LoG ROI extraction and return the final mask, hull polygons, and intermediates."""
+    """Run ROI extraction and return the final mask, hull polygons, and intermediates."""
     if cfg is None:
         cfg = RoiConfig()
     if not isinstance(img, np.ndarray):
         raise TypeError(f"Expected numpy.ndarray input, got {type(img).__name__}")
+
+    from .policies import prepare_2d_array, resolve_modality
+
+    if cfg.roi_policy == "body":
+        ext, _qa = _extract_policy_result(img, cfg)
+        return ext
+
+    if img.ndim == 2 or np.squeeze(img).ndim == 2 or img.ndim == 3:
+        try:
+            arr2d = prepare_2d_array(img, cfg)
+            modality, in_hu = resolve_modality(arr2d, cfg)
+        except ValueError:
+            arr2d = img
+            modality, in_hu = "xray", False
+        if modality == "ct" and in_hu and cfg.organ == "lungs" and cfg.strategy is None:
+            ext, _qa = _extract_policy_result(arr2d, cfg)
+            return ext
+
     if img.ndim != 2:
         raise ValueError(f"Expected 2D grayscale array (HxW), got shape {img.shape}")
 
@@ -345,3 +455,78 @@ def roi_mask_with_polygons(
     """
     res = extract_roi_details(img, cfg)
     return res.mask, [p.copy() for p in res.hull_polygons]
+
+
+def roi_masks(
+    img: np.ndarray,
+    cfg: RoiConfig | None = None,
+    dicom_modality: str | None = None,
+) -> dict[str, object]:
+    """Run both ``organ`` and ``body`` ROI policies on ``img`` for side-by-side comparison.
+
+    Returns a dictionary ``{"organ": bool HxW, "body": bool HxW, "qa": dict}``.
+    """
+    from dataclasses import replace
+    import time
+    from .policies import extract_body_roi, extract_ct_lungs_roi, prepare_2d_array, resolve_modality
+
+    if not isinstance(img, np.ndarray):
+        raise TypeError(f"Expected numpy.ndarray input, got {type(img).__name__}")
+    base_cfg = cfg or RoiConfig()
+    arr2d = prepare_2d_array(img, base_cfg)
+    modality, in_hu = resolve_modality(arr2d, base_cfg, dicom_modality=dicom_modality)
+
+    body_cfg = replace(base_cfg, roi_policy="body")
+    organ_cfg = replace(base_cfg, roi_policy="organ")
+
+    t0 = time.perf_counter()
+    body_out = extract_body_roi(arr2d, body_cfg, dicom_modality=dicom_modality)
+    runtime_ms_body = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    if modality == "ct" and in_hu and organ_cfg.organ == "lungs" and organ_cfg.strategy is None:
+        organ_out = extract_ct_lungs_roi(arr2d, organ_cfg, dicom_modality=dicom_modality)
+        organ_mask = organ_out.mask
+        organ_solidity = organ_out.solidity
+        organ_hull_inflation = organ_out.hull_inflation
+        organ_qa_failed = organ_out.qa_failed
+    else:
+        ext = extract_roi_details(arr2d, organ_cfg)
+        organ_mask = ext.mask
+        organ_solidity, organ_hull_inflation = _mask_solidity_and_inflation(organ_mask)
+        organ_qa_failed = not np.any(organ_mask)
+    runtime_ms_organ = (time.perf_counter() - t1) * 1000.0
+
+    n_organ = int(np.count_nonzero(organ_mask))
+    organ_in_body = (
+        float(np.count_nonzero(organ_mask & body_out.mask) / n_organ)
+        if n_organ > 0
+        else float("nan")
+    )
+
+    qa: dict[str, object] = {
+        "modality": modality,
+        "in_hu": in_hu,
+        "roi_fraction_organ": float(np.mean(organ_mask)),
+        "roi_fraction_body": body_out.roi_fraction,
+        "organ_in_body": organ_in_body,
+        "body_touches_border": body_out.touches_border,
+        "border_pixel_frac": body_out.border_pixel_frac,
+        "qa_failed": body_out.qa_failed,
+        "qa_failed_body": body_out.qa_failed,
+        "qa_failed_organ": organ_qa_failed,
+        "qa_reason": body_out.qa_reason,
+        "solidity": body_out.solidity,
+        "hull_inflation": body_out.hull_inflation,
+        "solidity_body": body_out.solidity,
+        "hull_inflation_body": body_out.hull_inflation,
+        "solidity_organ": organ_solidity,
+        "hull_inflation_organ": organ_hull_inflation,
+        "runtime_ms_organ": runtime_ms_organ,
+        "runtime_ms_body": runtime_ms_body,
+    }
+    return {
+        "organ": organ_mask,
+        "body": body_out.mask,
+        "qa": qa,
+    }
